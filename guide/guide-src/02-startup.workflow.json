@@ -1,0 +1,47 @@
+{
+  "schema_version": 2,
+  "diagram_type": "workflow",
+  "meta": { "title": "start-all: what one call sets in motion", "output": "guide-src/preview/02-startup.html", "quality_profile": "standard" },
+  "lanes": [
+    { "id": "caller", "label": "Caller" },
+    { "id": "radar", "label": "Radar (calling thread)" },
+    { "id": "workers", "label": "Spawned threads" },
+    { "id": "wire", "label": "Solana session" },
+    { "id": "fail", "label": "Failure path", "variant": "exception" }
+  ],
+  "phases": [
+    { "id": "init", "label": "Reset + bind", "fromCol": 0, "toCol": 2 },
+    { "id": "start", "label": "Spawn workers", "fromCol": 3, "toCol": 3, "variant": "emphasis" },
+    { "id": "run", "label": "Subscribe + stream", "fromCol": 4, "toCol": 5, "variant": "dashed" }
+  ],
+  "groups": [
+    { "id": "three", "label": "three threads, one each", "lane": "workers", "fromCol": 4, "toCol": 5, "variant": "emphasis" },
+    { "id": "retry", "label": "retries until stopped", "lane": "fail", "fromCol": 4, "toCol": 4, "variant": "security" }
+  ],
+  "mainPath": ["call", "reset", "bind", "spawn", "dial", "sub", "live"],
+  "nodes": [
+    { "id": "call", "lane": "caller", "col": 0, "type": "external", "label": "start-all 8080", "sublabel": "idempotent call" },
+    { "id": "reset", "lane": "radar", "col": 1, "width": 116, "type": "backend", "label": "stop-all", "sublabel": "threads + sockets" },
+    { "id": "bind", "lane": "radar", "col": 2, "type": "backend", "label": "open-listener", "sublabel": "bind 0.0.0.0:8080", "tag": "reuse-address" },
+    { "id": "spawn", "lane": "radar", "col": 3, "type": "backend", "label": "spawn", "sublabel": "accept + heartbeat + client" },
+    { "id": "dial", "lane": "workers", "col": 4, "type": "backend", "label": "client-loop", "sublabel": "ws-open, then read" },
+    { "id": "sub", "lane": "wire", "col": 4, "type": "backend", "label": "logsSubscribe", "sublabel": "mentions: USDC", "tag": "confirmed" },
+    { "id": "live", "lane": "wire", "col": 5, "type": "backend", "label": "live", "sublabel": "frames become events" },
+    { "id": "backoff", "lane": "fail", "col": 4, "type": "security", "label": "backoff", "sublabel": "1, 2, 4 ... 30 s", "tag": "never gives up" }
+  ],
+  "edges": [
+    { "from": "call", "to": "reset", "label": "port", "variant": "emphasis" },
+    { "from": "reset", "to": "bind" },
+    { "from": "bind", "to": "spawn" },
+    { "from": "spawn", "to": "dial", "variant": "emphasis" },
+    { "from": "dial", "to": "sub", "variant": "emphasis" },
+    { "from": "sub", "to": "live" },
+    { "from": "dial", "to": "sub", "id": "handshake-fails", "label": "no 101", "variant": "security", "role": "error" },
+    { "from": "live", "to": "backoff", "label": "socket lost", "variant": "security", "role": "error" },
+    { "from": "backoff", "to": "dial", "label": "re-dial", "variant": "dashed", "role": "return" }
+  ],
+  "cards": [
+    { "dot": "emerald", "title": "Order matters", "items": ["stop-all first, so start-all is safe to call twice", "The listener binds before any thread can accept", "Counters reset while nothing is running yet"] },
+    { "dot": "rose", "title": "The only exit", "items": ["No failure escapes start-all: the client loop backs off and redials", "A port that is already taken is the one real startup error"] }
+  ]
+}

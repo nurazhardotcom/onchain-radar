@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "chain-radar: one loop from Solana to the browser",
+    "output": "guide-src/preview/01-system.html",
+    "quality_profile": "showcase",
+    "visual_preset": "blueprint"
+  },
+  "components": [
+    { "id": "solana",  "type": "external",   "label": "Solana mainnet-beta", "sublabel": "api.mainnet-beta.solana.com", "pos": [30, 170],  "size": [150, 64] },
+    { "id": "ssl",     "type": "cloud",      "label": "openssl s_client",    "sublabel": "TLS in a child process",  "pos": [260, 170], "size": [150, 64] },
+    { "id": "ws",      "type": "backend",    "label": "WS client",           "sublabel": "RFC 6455 frames",        "pos": [490, 170], "size": [142, 64] },
+    { "id": "parse",   "type": "backend",    "label": "JSON reader",         "sublabel": "never throws",           "pos": [712, 170], "size": [142, 64] },
+    { "id": "classify","type": "backend",    "label": "classify",            "sublabel": "air / armor / infantry",  "pos": [934, 170], "size": [140, 64] },
+    { "id": "hub",     "type": "messagebus", "label": "SSE hub",             "sublabel": "subscriber list",        "pos": [1154, 170],"size": [140, 64] },
+    { "id": "server",  "type": "backend",    "label": "HTTP server",         "sublabel": ":8080 /events /status",  "pos": [1374, 170],"size": [140, 64] },
+    { "id": "clients", "type": "external",   "label": "Browsers / curl",    "sublabel": "text/event-stream",      "pos": [1594, 170],"size": [142, 64] },
+    { "id": "retry",   "type": "backend",    "label": "reconnect loop",      "sublabel": "backoff 1 s to 30 s",    "pos": [490, 330], "size": [142, 60] },
+    { "id": "clocks",  "type": "backend",    "label": "timers",              "sublabel": "ping 20 s, hb 15 s",     "pos": [1154, 330],"size": [140, 60] }
+  ],
+  "boundaries": [
+    { "kind": "security-group", "label": "one SBCL image, no Quicklisp", "wraps": ["ws", "parse", "classify", "hub", "server", "retry", "clocks"], "pad": 18 },
+    { "kind": "security-group", "label": "TLS carrier", "wraps": ["ssl"], "pad": 12 }
+  ],
+  "connections": [
+    { "from": "solana", "to": "ssl", "label": "wss", "variant": "emphasis" },
+    { "from": "ssl", "to": "ws", "label": "octets" },
+    { "from": "ws", "to": "parse", "label": "frames" },
+    { "from": "parse", "to": "classify", "label": "fields" },
+    { "from": "classify", "to": "hub", "label": "event" },
+    { "from": "hub", "to": "server", "label": "data:" },
+    { "from": "server", "to": "clients", "label": "SSE", "variant": "emphasis" },
+    { "from": "retry", "to": "ws", "label": "re-dial", "variant": "dashed", "fromSide": "top", "toSide": "bottom" },
+    { "from": "clocks", "to": "hub", "label": "hb", "variant": "dashed", "fromSide": "top", "toSide": "bottom" },
+    { "from": "clocks", "to": "ws", "label": "ping", "variant": "dashed" }
+  ],
+  "cards": [
+    { "dot": "cyan", "title": "The one non-Lisp dependency", "items": ["openssl carries TLS; the image only reads and writes its pipes", "Latin-1 makes one character exactly one octet", "sb-bsd-sockets serves HTTP and the SSE fan-out"] },
+    { "dot": "emerald", "title": "Threads, one job each", "items": ["The receive loop only reads, so a slow browser cannot stall Solana", "Any thread that produced an event may broadcast it", "A ping thread lives and dies with its transport"] }
+  ]
+}

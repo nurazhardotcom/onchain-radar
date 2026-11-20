@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "diagram_type": "dataflow",
+  "meta": { "title": "A notification becomes four fixed keys", "output": "guide-src/preview/05-pipeline.html", "visual_preset": "signal-flow", "quality_profile": "standard" },
+  "stages": [
+    { "label": "Wire" }, { "label": "Parse" }, { "label": "Route" },
+    { "label": "Classify" }, { "label": "Encode + broadcast" }
+  ],
+  "nodes": [
+    { "id": "frame", "type": "backend", "label": "text frame", "sublabel": "utf8-decode", "stage": 0, "row": 0, "tag": "octets" },
+    { "id": "parse", "type": "backend", "label": "json-parse", "sublabel": "(value, ok)", "stage": 1, "row": 0, "tag": "never throws" },
+    { "id": "bad", "type": "database", "label": "bad_json++", "sublabel": "malformed input", "stage": 1, "row": 2, "tag": "counted" },
+    { "id": "dispatch", "type": "backend", "label": "dispatch-text", "sublabel": "which method?", "stage": 2, "row": 0, "tag": "one entry point" },
+    { "id": "ack", "type": "messagebus", "label": "result: id", "sublabel": "subscription open", "stage": 2, "row": 2, "tag": "logged" },
+    { "id": "extract", "type": "backend", "label": "extract", "sublabel": "sig, err, logs", "stage": 3, "row": 0, "tag": "hash-table guard" },
+    { "id": "classify", "type": "backend", "label": "classify", "sublabel": "air / armor / infantry", "stage": 3, "row": 1, "tag": "pure function" },
+    { "id": "encode", "type": "backend", "label": "event-json", "sublabel": "sig, unit, depth, blocked", "stage": 4, "row": 0, "tag": "fixed order" },
+    { "id": "publish", "type": "messagebus", "label": "publish", "sublabel": "data: {...} blank line", "stage": 4, "row": 1, "tag": "SSE frame" },
+    { "id": "sse", "type": "external", "label": "SSE clients", "sublabel": "browser, curl", "stage": 4, "row": 3, "tag": "one thread each" }
+  ],
+  "flows": [
+    { "from": "frame", "to": "parse", "label": "payload", "classification": "utf8", "variant": "emphasis" },
+    { "from": "parse", "to": "dispatch", "label": "object", "classification": "hash table", "variant": "emphasis" },
+    { "from": "parse", "to": "bad", "label": "nil", "classification": "garbage, empty, truncated", "variant": "security" },
+    { "from": "dispatch", "to": "extract", "label": "logsNotification", "classification": "method match", "variant": "emphasis" },
+    { "from": "dispatch", "to": "ack", "label": "result", "classification": "subscription id", "variant": "dashed" },
+    { "from": "extract", "to": "classify", "label": "err + depth", "classification": "depth = length of logs", "variant": "default" },
+    { "from": "classify", "to": "encode", "label": "unit, blocked", "classification": "(values)", "variant": "default" },
+    { "from": "encode", "to": "publish", "label": "string", "classification": "already valid JSON", "variant": "emphasis" },
+    { "from": "publish", "to": "sse", "label": "data: line", "classification": "no re-encode", "variant": "emphasis" }
+  ],
+  "cards": [
+    { "dot": "emerald", "title": "Failure is a branch, not an exception", "items": ["json-parse answers (nil nil) instead of signalling", "A notification that is not a hash table produces no event", "bad_json counts, so a parser bug is visible in /status"] },
+    { "dot": "cyan", "title": "One encoder", "items": ["The JSON string is built once and copied to every subscriber", "No per-client serialisation on the broadcast path"] }
+  ]
+}

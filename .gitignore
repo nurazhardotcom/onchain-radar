@@ -1,6 +1,9 @@
-# the explainer page: generated locally by guide/guide-src/build-guide.mjs,
-# 4.4 MB of inlined assets, rebuilt on demand -- not source.
-/guide/
+# The explainer page is generated -- 4.3 MB of inlined assets, rebuilt on
+# demand.  Its sources are kept: guide/guide.json, guide/guide-src/*.json,
+# guide/guide-src/build-guide.mjs (previews are throwaway renders).
+/guide/guide.html
+/guide/guide.delivery.json
+/guide/guide-src/preview/
 
 # SBCL build junk
 *.fasl

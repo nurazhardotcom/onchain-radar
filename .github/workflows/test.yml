@@ -1,0 +1,30 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  sbcl:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install SBCL
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y sbcl
+          sbcl --version
+
+      - name: Compile the module
+        run: sbcl --non-interactive --eval '(compile-file "chain-radar.lisp")'
+
+      - name: Run the test suite
+        run: sbcl --script chain-radar-test.lisp
+
+      - name: Load it the way a user would
+        run: |
+          sbcl --non-interactive --load chain-radar.lisp \
+               --eval '(format t "watching ~s~%" (radar:mentions-list))'

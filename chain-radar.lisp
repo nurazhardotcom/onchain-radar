@@ -16,17 +16,26 @@
 ;;;;   curl -N  localhost:8080/events   ; the stream: data: {...} per event
 ;;;;   open     http://127.0.0.1:8080/  ; same stream, live in a browser
 ;;;;
-;;;;   Wire format, one event per line:
-;;;;     data: {"sig":"<signature>","unit":"armor","depth":117,"blocked":false}
+;;;;   Wire format, one event per line (the id is the SSE Last-Event-ID):
+;;;;     id: 8123
+;;;;     data: {"sig":"4fT...","unit":"armor","depth":117,"blocked":false}
 ;;;;
-;;;; Knobs: *endpoint* *mention* *commitment* *armor-depth* *ping-interval*
-;;;; (seconds between keepalive pings) *read-timeout* (seconds of silence
-;;;; before reconnecting) *max-backoff* *verbose*.
+;;;;   A client that drops reconnects with the browser's Last-Event-ID and
+;;;;   the radar replays what its ring still holds (section 9), so a refresh
+;;;;   or a flaky link loses nothing; GET /recent?n=50 reads the ring whole.
+;;;;
+;;;; Knobs: *endpoint* *mentions* (a list of mints) *commitment* *armor-cu*
+;;;; (compute units above which a transaction is armour, 200000) *armor-depth*
+;;;; (log lines, used only when the logs carry no compute-unit line, 25)
+;;;; *ping-interval* *read-timeout* *max-backoff* *ring-size* *queue-limit*
+;;;; *verbose*.  Each also reads RADAR_* from the environment: ENV-CONFIG,
+;;;; called by START-ALL.
 ;;;;
 ;;;; Classification (see CLASSIFY):
-;;;;   program error in the notification   -> "air"      blocked = T
-;;;;   log depth (number of log lines) > 25-> "armor"    blocked = NIL
-;;;;   everything else                     -> "infantry" blocked = NIL
+;;;;   program error in the notification    -> "air"      blocked = T
+;;;;   compute units consumed > 200000      -> "armor"    blocked = NIL
+;;;;   no CU line and log lines > 25        -> "armor"    blocked = NIL
+;;;;   everything else                      -> "infantry" blocked = NIL
 ;;;;
 ;;;; Resilience: every socket read/write is wrapped, JSON is parsed by a
 ;;;; recursive-descent parser that answers (values nil nil) instead of
@@ -44,8 +53,9 @@
                 #:make-mutex #:with-mutex #:make-thread #:join-thread
                 #:thread-name #:list-all-threads)
   (:export #:start-all #:stop-all #:running-p #:status
-           #:classify #:event-json
-           #:*endpoint* #:*mention* #:*commitment* #:*armor-depth* #:*port*
+           #:classify #:event-json #:env-config #:mentions-list
+           #:*endpoint* #:*mention* #:*mentions* #:*commitment*
+           #:*armor-depth* #:*armor-cu* #:*port* #:*ring-size* #:*queue-limit*
            #:*read-timeout* #:*ping-interval* #:*max-backoff* #:*verbose*))
 
 (in-package #:chain-radar)
@@ -54,7 +64,10 @@
 ;;; compiler stays quiet about the forward references.
 (declaim (ftype function jp-value jp-array jp-object jp-string
                     jp-literal jp-number jp-hex4 jp-hex4-at
-                    publish split-lines stop-all))
+                    publish split-lines stop-all silent-for healthy-p
+                    health-json ring-since ring-recent ring-frame recent-json
+                    http-headers header query-int json-string-of
+                    subscriber-writer subq-push subq-pop))
 
 ;;; ===================================================================
 ;;; 0. knobs
@@ -64,12 +77,38 @@
   "WebSocket RPC endpoint of the cluster.")
 
 (defvar *mention* "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
-  "Account whose log mentions we subscribe to (USDC mint).")
+  "Account whose log mentions we subscribe to (USDC mint).  Kept for the
+single-mint case; MENTIONS-LIST is what the subscription uses.")
+
+(defvar *mentions* nil
+  "List of mints to subscribe to.  NIL means (LIST *MENTION*).")
+
+(defun mentions-list ()
+  "The mints the radar watches."
+  (if *mentions* (copy-list *mentions*) (list *mention*)))
 
 (defvar *commitment* "confirmed")
 
+(defvar *armor-cu* 200000
+  "Compute units consumed above this are armour: a heavy transaction.  A plain
+token transfer spends a few thousand; a routed swap, tens of thousands.  On the
+live USDC stream 200k is about the ninetieth percentile -- roughly one event in
+ten is armour.")
+
 (defvar *armor-depth* 25
-  "Logs deeper than this are armour: a big transaction.")
+  "Log lines above this are armour, used only when the runtime logged no
+compute-unit line (see CLASSIFY).")
+
+(defvar *ring-size* 2048
+  "Events kept for Last-Event-ID replay and GET /recent.")
+
+(defvar *replay-initial* 200
+  "Events replayed to a client that sends no Last-Event-ID: a fresh browser
+gets the recent past, not the whole ring.")
+
+(defvar *queue-limit* 256
+  "Frames buffered per subscriber.  Beyond this the oldest is dropped, so a
+slow browser lags behind but never blocks the publisher.")
 
 (defvar *ping-interval* 20
   "Seconds between WebSocket pings when the stream is idle.")
@@ -80,6 +119,64 @@
 (defvar *max-backoff* 30)
 (defvar *verbose* t)
 (defvar *port* 8080)
+
+;;; ---- the environment: RADAR_* overrides the defaults ---------------
+;;; A container or a systemd unit should not have to rewrite Lisp to move a
+;;; port or watch a different mint.
+
+(defvar *env-overrides* nil
+  "Alist of NAME -> value read before the real environment.  For tests, and
+for an embedding image that would rather not use setenv.")
+
+(defun getenv-str (name)
+  "Non-empty, trimmed value of the environment variable NAME, else NIL."
+  (let ((v (or (cdr (assoc name *env-overrides* :test #'string-equal))
+                (sb-ext:posix-getenv name))))
+    (when v
+      (let ((v (string-trim '(#\Space #\Tab #\Return) v)))
+        (and (plusp (length v)) v)))))
+
+(defun split-on (char string)
+  "Split STRING at every CHAR; trims, keeps empty pieces out."
+  (remove-if #'zerop
+             (loop for start = 0 then (1+ end)
+                   for end = (position char string :start start)
+                   collect (string-trim '(#\Space #\Tab) (subseq string start (or end (length string))))
+                   while end)
+             :key #'length))
+
+(defun env-config ()
+  "Apply RADAR_* over the defaults, so deployment needs no Lisp edit.
+Returns the effective port.  Variables: RADAR_PORT RADAR_ENDPOINT
+RADAR_MENTIONS (comma separated) RADAR_MENTION RADAR_COMMITMENT
+RADAR_ARMOR_CU RADAR_ARMOR_DEPTH RADAR_RING_SIZE RADAR_QUEUE_LIMIT
+RADAR_PING_INTERVAL RADAR_READ_TIMEOUT RADAR_MAX_BACKOFF RADAR_VERBOSE."
+  (flet ((num (name place)
+           (let ((v (getenv-str name)))
+             (when v
+               (let ((n (parse-integer v :junk-allowed t)))
+                 (when n (setf (symbol-value place) n)))))))
+    (let ((v (getenv-str "RADAR_ENDPOINT"))) (when v (setf *endpoint* v)))
+    (let ((v (getenv-str "RADAR_MENTIONS")))
+      (when v
+        (let ((mints (split-on #\, v)))
+          (when mints (setf *mentions* mints *mention* (first mints))))))
+    (let ((v (getenv-str "RADAR_MENTION")))
+      (when v (setf *mention* v *mentions* (list v))))
+    (let ((v (getenv-str "RADAR_COMMITMENT"))) (when v (setf *commitment* v)))
+    (let ((v (getenv-str "RADAR_PORT")))
+      (when v (let ((n (parse-integer v :junk-allowed t))) (when n (setf *port* n)))))
+    (let ((v (getenv-str "RADAR_VERBOSE")))
+      (when v
+        (setf *verbose* (not (member v '("0" "false" "no" "off") :test #'string-equal)))))
+    (num "RADAR_ARMOR_CU" '*armor-cu*)
+    (num "RADAR_ARMOR_DEPTH" '*armor-depth*)
+    (num "RADAR_RING_SIZE" '*ring-size*)
+    (num "RADAR_QUEUE_LIMIT" '*queue-limit*)
+    (num "RADAR_PING_INTERVAL" '*ping-interval*)
+    (num "RADAR_READ_TIMEOUT" '*read-timeout*)
+    (num "RADAR_MAX_BACKOFF" '*max-backoff*)
+    *port*))
 
 ;;; ===================================================================
 ;;; 1. small utilities
@@ -355,19 +452,26 @@ thread would otherwise take the whole image down with it."
            do (when (plusp i) (write-char #\, stream))
               (json-render (aref value i) stream))
      (write-char #\] stream))
+    ((eql t) (write-string "true" stream))
+    (null (write-string "false" stream))
     (t (format stream "~a" value))))
 
 (defun json-brief (value &optional (limit 240))
   (let ((s (with-output-to-string (o) (json-render value o))))
     (subseq s 0 (min limit (length s)))))
 
-(defun event-json (sig unit depth blocked)
-  "The wire shape: {\"sig\":..,\"unit\":..,\"depth\":N,\"blocked\":bool}"
+(defun event-json (sig unit depth blocked &optional mint)
+  "The wire shape:
+{\"sig\":..,\"unit\":..,\"depth\":N,\"blocked\":bool[,\"mint\":..]}"
   (with-output-to-string (s)
     (write-string "{\"sig\":" s)
     (json-escape-string sig s)
-    (format s ",\"unit\":\"~a\",\"depth\":~d,\"blocked\":~a}"
-            unit depth (if blocked "true" "false"))))
+    (format s ",\"unit\":\"~a\",\"depth\":~d,\"blocked\":~a"
+            unit depth (if blocked "true" "false"))
+    (when mint
+      (write-string ",\"mint\":" s)
+      (json-escape-string mint s))
+    (write-char #\} s)))
 
 ;;; ===================================================================
 ;;; 3. transport: a byte pipe, either an openssl child (TLS) or a socket
@@ -460,8 +564,11 @@ stdout are ours, so the module needs no Lisp TLS library at all."
   (let* ((proc (sb-ext:run-program
                  "openssl"
                  (list "s_client" "-quiet" "-verify_quiet"
-                       "-connect" (format nil "~a:~d" host port)
-                       "-servername" host)
+                       ;; verify the chain; a bad certificate kills the
+                       ;; child, the read sees EOF, the loop reconnects
+                       "-verify_return_error" "-verify" "5"
+                       "-servername" host
+                       "-connect" (format nil "~a:~d" host port))
                  :input :stream :output :stream
                  :search t
                  :error "/dev/null"
@@ -604,16 +711,55 @@ must be able to reach into a quiet connection without waiting out a minute."
 ;;; 5. classification
 ;;; ===================================================================
 
-(defun classify (errored-p depth)
+(defun compute-units-in (line)
+  "N from \"<prog> consumed N of M compute units\", or NIL."
+  (when (and (stringp line)
+             (search " consumed " line)
+             (search " compute units" line))
+    (let* ((p (search " consumed " line))
+                   (start (+ p 10))
+                   (end (position #\Space line :start start)))
+      (when end
+        (let ((n (parse-integer line :start start :end end :junk-allowed t)))
+          (and n (plusp n) n))))))
+
+(defun compute-units (logs)
+  "The largest compute-unit count the runtime logged, or NIL when the logs
+carry none.  Each program invocation logs its consumption; the largest is the
+closest thing the logs give to the transaction's total, and it is what
+separates a transfer (a few thousand) from a routed swap (tens of thousands)."
+  (when (vectorp logs)
+    (let ((best nil))
+      (loop for line across logs
+            for n = (compute-units-in line)
+            when n do (setf best (if best (max best n) n)))
+      best)))
+
+(defun classify (errored-p depth &optional (limit *armor-depth*))
   "ERORED-P: the notification carried a non-null `err'.
-DEPTH: number of log lines for the transaction.
+DEPTH: compute units consumed, or the log-line count when no CU was logged.
+LIMIT: the armour threshold for that measure (*armor-cu* or *armor-depth*).
 Returns (values unit blocked-p)."
   (cond (errored-p (values "air" t))
-        ((> (or depth 0) *armor-depth*) (values "armor" nil))
+        ((> (or depth 0) (or limit 0)) (values "armor" nil))
         (t (values "infantry" nil))))
 
-(defun notification->event (msg)
-  "A decoded logsNotification -> event JSON string, or NIL if it is not one."
+(defun detect-mint (logs)
+  "Best effort: the watched mint whose address appears in the logs, else the
+first watched mint.  The notification carries no account keys, so with a
+single mint this is exact and with several it is a hint."
+  (or (and (vectorp logs)
+           (block found
+             (loop for line across logs
+                   when (stringp line)
+                   do (dolist (m (mentions-list))
+                        (when (search m line) (return-from found m))))
+             nil))
+      (first (mentions-list))))
+
+(defun notification->event (msg &optional mint-hint)
+  "A decoded logsNotification -> event JSON string, or NIL if it is not one.
+Returns (values json unit depth blocked sig mint)."
   (let* ((params (jget msg "params"))
          (result (jget params "result"))
          (value (jget result "value")))
@@ -621,9 +767,14 @@ Returns (values unit blocked-p)."
       (let* ((sig (or (jstring value "signature") (jstring result "signature") ""))
              (err (jget value "err" :null))
              (logs (jget value "logs"))
-             (depth (if (vectorp logs) (length logs) 0)))
-        (multiple-value-bind (unit blocked) (classify (not (eq err :null)) depth)
-          (values (event-json sig unit depth blocked) unit depth blocked sig))))))
+             (cu (compute-units logs))
+             (lines (if (vectorp logs) (length logs) 0))
+             (depth (or cu lines))
+             (limit (if cu *armor-cu* *armor-depth*))
+             (mint (or mint-hint (detect-mint logs))))
+        (multiple-value-bind (unit blocked) (classify (not (eq err :null)) depth limit)
+          (values (event-json sig unit depth blocked mint)
+                  unit depth blocked sig mint))))))
 
 ;;; ===================================================================
 ;;; 6. the subscription client
@@ -633,16 +784,30 @@ Returns (values unit blocked-p)."
 (defvar *listener* nil)
 (defvar *transport* nil)
 (defvar *transport-lock* (make-mutex :name "chain-radar/current"))
-(defvar *sub-id* nil)
+(defvar *subs* (make-hash-table) "subscription id -> mint")
+(defvar *subs-pending* (make-hash-table) "request id -> mint, until the ack")
+
+(defun subscription-count () (hash-table-count *subs*))
+
+(defun subscribed-p ()
+  "Every watched mint has been acknowledged by the RPC."
+  (and (plusp (subscription-count))
+       (>= (subscription-count) (length (mentions-list)))))
+
+(defun reset-subscriptions () (clrhash *subs*) (clrhash *subs-pending*))
 
 ;; Counters are FIXNUM globals: ATOMIC-INCF needs a proclaim'd type, and
 ;; every thread touches them.
-(declaim (type fixnum *events* *reconnects* *bad-json* *notifications* *pongs*))
+(declaim (type fixnum *events* *reconnects* *bad-json* *notifications* *pongs*
+                     *last-event-id* *last-event-time* *sse-dropped*))
 (sb-ext:defglobal *events* 0)
 (sb-ext:defglobal *reconnects* 0)
 (sb-ext:defglobal *bad-json* 0)
 (sb-ext:defglobal *notifications* 0)
 (sb-ext:defglobal *pongs* 0)
+(sb-ext:defglobal *last-event-id* 0)
+(sb-ext:defglobal *last-event-time* 0)
+(sb-ext:defglobal *sse-dropped* 0)
 
 (defun current-transport ()
   (with-mutex (*transport-lock*) *transport*))
@@ -650,16 +815,38 @@ Returns (values unit blocked-p)."
 (defun set-current-transport (tr)
   (with-mutex (*transport-lock*) (setf *transport* tr)))
 
-(defun subscribe-request (id)
+(defun subscribe-request (id mint)
+  "One logsSubscribe for one mint: Solana's mentions filter takes a single
+address, so watching several mints means several subscriptions."
   (with-output-to-string (s)
     (format s "{\"jsonrpc\":\"2.0\",\"id\":~d,\"method\":\"logsSubscribe\",\"params\":[{\"mentions\":[" id)
-    (json-escape-string *mention* s)
-    (format s "]},{\"commitment\":") 
+    (json-escape-string mint s)
+    (format s "]},{\"commitment\":")
     (json-escape-string *commitment* s)
     (write-string "}]}" s)))
 
-(defun send-subscribe (tr &optional (id 1))
-  (transport-write tr (ws-encode-frame (subscribe-request id))))
+(defun send-subscribe (tr)
+  "Subscribe once per watched mint; remember which request asked for what."
+  (loop for mint in (mentions-list)
+        for id from 1
+        do (setf (gethash id *subs-pending*) mint)
+           (transport-write tr (ws-encode-frame (subscribe-request id mint)))
+           (log* "asking for logs mentioning ~a (request ~d)" mint id)))
+
+(defun note-subscription (msg)
+  "{\"id\": request, \"result\": subscription} -- bind the two to the mint."
+  (let ((req (jget msg "id"))
+        (sid (jget msg "result")))
+    (when (and (integerp req) (integerp sid))
+      (let ((mint (gethash req *subs-pending*)))
+        (when mint
+          (setf (gethash sid *subs*) mint))
+        (log* "subscribed to ~a as id ~d" (or mint "?") sid))))
+  ;; HEALTHY-P judges silence; a fresh subscription is not silence, so the
+  ;; moment every mint is acked counts as a heartbeat.
+  (when (and (plusp (subscription-count))
+             (>= (subscription-count) (length (mentions-list))))
+    (setf *last-event-time* (get-universal-time))))
 
 (defun dispatch-text (text)
   "One WebSocket text message in; classification out."
@@ -670,16 +857,19 @@ Returns (values unit blocked-p)."
       ((stringp (jget msg "method"))
        (when (string= (jget msg "method") "logsNotification")
          (handler-case
-             (multiple-value-bind (json unit depth blocked sig) (notification->event msg)
+             (multiple-value-bind (json unit depth blocked sig mint)
+                 (notification->event msg (gethash (jget (jget msg "params") "subscription")
+                                                   *subs*))
                (when json
                  (publish json)
                  (count* *events*)
                  (when *verbose*
-                   (log* "~a depth=~d ~a ~a" unit depth
+                   (log* "~a depth=~d ~a ~a ~a" unit depth
                          (if blocked "blocked" "ok     ")
-                         (subseq sig 0 (min 16 (length sig)))))))
+                         (subseq sig 0 (min 16 (length sig)))
+                         (subseq (or mint "?") 0 (min 6 (length (or mint "?"))))))))
            (error (e) (count* *bad-json*) (log* "notification error: ~a" e)))))
-      ((jget msg "result") (setf *sub-id* (jget msg "result")) (log* "subscribed, id=~a" *sub-id*))
+      ((jget msg "result") (note-subscription msg))
       ((jget msg "error") (log* "rpc error: ~a" (json-brief (jget msg "error"))))
       (t nil))))
 
@@ -765,7 +955,7 @@ to stop.  Returns the keyword saying which."
                        (unwind-protect
                             (receive-loop tr)
                          (set-current-transport nil)
-                         (setf *sub-id* nil)
+                         (reset-subscriptions)
                          (ignore-errors (ws-close tr))
                          (ignore-errors (sb-thread:join-thread pinger :timeout 5 :default nil))
                          (transport-close tr))))
@@ -775,18 +965,90 @@ to stop.  Returns the keyword saying which."
                (when *running*
                  (count* *reconnects*)
                  (log* "reconnecting in ~ds" backoff)
-                 (loop repeat backoff while *running* do (sleep 1))
+                 ;; in quarter seconds, so STOP-ALL is felt promptly
+                 (loop repeat (* 4 backoff) while *running* do (sleep 0.25))
                  (setf backoff (min *max-backoff* (* 2 backoff))))))))
 
 ;;; ===================================================================
 ;;; 7. SSE fan-out
 ;;; ===================================================================
 
+;;; ---- the replay ring (Last-Event-ID and /recent) -------------------
+;;; Every published event gets an id and a slot; a reconnecting SSE client
+;;; names the last id it saw and gets the rest, as long as the ring holds it.
+
+(defstruct (ring-entry (:constructor make-ring-entry (id json))) id json)
+
+(defvar *ring* #())
+(defvar *ring-head* 0)
+(defvar *ring-lock* (make-mutex :name "chain-radar/ring"))
+(defun ring-init ()
+  (with-mutex (*ring-lock*)
+    (setf *ring* (make-array (max 1 *ring-size*) :initial-element nil)
+          *ring-head* 0
+          *last-event-id* 0
+          *last-event-time* 0)))
+
+(defun ring-push (json)
+  "File JSON under the next id; return the id."
+  (with-mutex (*ring-lock*)
+    (let ((id (incf *last-event-id*))
+          (n (length *ring*)))
+      (setf (aref *ring* *ring-head*) (make-ring-entry id json)
+            *ring-head* (mod (1+ *ring-head*) n)
+            *last-event-time* (get-universal-time))
+      id)))
+
+(defun ring-entries ()
+  "Live entries, oldest first."
+  (with-mutex (*ring-lock*)
+    (sort (remove nil (coerce *ring* 'list)) #'< :key #'ring-entry-id)))
+
+(defun ring-since (id)
+  "Entries newer than ID (NIL means all of them)."
+  (let ((id (or id 0)))
+    (remove-if (lambda (e) (<= (ring-entry-id e) id)) (ring-entries))))
+
+(defun ring-recent (n)
+  (let* ((all (ring-entries))
+         (k (min (max n 0) (length all))))
+    (subseq all (- (length all) k))))
+
+(defun ring-frame (e)
+  "One SSE frame: id, then data."
+  (format nil "id: ~d~%data: ~a~2%" (ring-entry-id e) (ring-entry-json e)))
+
+(defun recent-json (n)
+  "The ring's last N events, each with its id: {\"events\":[{\"id\":..,..}]}"
+  (with-output-to-string (o)
+    (write-string "{\"events\":[" o)
+    (loop for e in (ring-recent n)
+          for first = t then nil
+          do (unless first (write-char #\, o))
+             (let ((m (nth-value 0 (json-parse (ring-entry-json e)))))
+               (if (hash-table-p m)
+                   (progn (setf (gethash "id" m) (ring-entry-id e))
+                          (json-render m o))
+                   (progn (format o "{\"id\":~d,\"event\":" (ring-entry-id e))
+                          (write-string (ring-entry-json e) o)
+                          (write-char #\} o)))))
+    (write-string "]}" o)))
+
+;;; ---- subscribers: a queue and a writer thread each -------------------
+;;; Publishing never writes; it enqueues.  A browser that stops reading fills
+;;; its own queue and loses the oldest frames, and nobody else notices.
+
 (defstruct (subscriber (:constructor make-subscriber (stream)))
   stream
   (alive t)
   (since (get-universal-time))
-  (sent 0))
+  (sent 0)
+  (dropped 0)
+  (in '())                         ; newest first
+  (out '())                        ; oldest first
+  (len 0)
+  (lock (make-mutex :name "chain-radar/sse"))
+  thread)
 
 (defvar *subscribers* '())
 (defvar *subscribers-lock* (make-mutex :name "chain-radar/subscribers"))
@@ -796,18 +1058,39 @@ to stop.  Returns the keyword saying which."
 
 (defun subscriber-add (stream)
   (let ((s (make-subscriber stream)))
+    (setf (subscriber-thread s)
+          (spawn "chain-radar-sse-writer" (lambda () (subscriber-writer s))))
     (with-mutex (*subscribers-lock*) (push s *subscribers*))
     (log* "sse client attached (~d live)" (subscriber-count))
     s))
 
 (defun subscriber-drop (s)
-  (with-mutex (*subscribers-lock*) (setf *subscribers* (delete s *subscribers*)))
-  (setf (subscriber-alive s) nil))
+  (setf (subscriber-alive s) nil)
+  (with-mutex (*subscribers-lock*) (setf *subscribers* (delete s *subscribers*))))
 
-(defun send-chunk (s bytes)
+(defun subq-pop (s)
+  "Remove and return the oldest frame.  The caller holds the lock."
+  (when (null (subscriber-out s))
+    (setf (subscriber-out s) (nreverse (subscriber-in s))
+          (subscriber-in s) nil))
+  (let ((bytes (pop (subscriber-out s))))
+    (when bytes (decf (subscriber-len s)))
+    bytes))
+
+(defun subq-push (s bytes)
+  "Queue BYTES; past *QUEUE-LIMIT* the oldest frame is dropped."
+  (with-mutex ((subscriber-lock s))
+    (push bytes (subscriber-in s))
+    (incf (subscriber-len s))
+    (loop while (> (subscriber-len s) *queue-limit*)
+          do (unless (subq-pop s) (return))
+             (incf (subscriber-dropped s))
+             (sb-ext:atomic-incf *sse-dropped*))))
+
+(defun subscriber-write (s bytes)
   (handler-case
       (progn
-        (sb-sys:with-deadline (:seconds 5)
+        (sb-sys:with-deadline (:seconds 2)
           (write-sequence bytes (subscriber-stream s))
           (finish-output (subscriber-stream s)))
         (incf (subscriber-sent s))
@@ -815,16 +1098,33 @@ to stop.  Returns the keyword saying which."
     (sb-sys:deadline-timeout () nil)
     (error () nil)))
 
+(defun subscriber-writer (s)
+  "One thread per client: drain the queue, write, flush.  When the queue is
+empty it sleeps 20ms, so a slow client costs latency and never the publisher."
+  (loop
+    (let ((frames '()))
+      (with-mutex ((subscriber-lock s))
+        (loop for b = (subq-pop s) while b do (push b frames)))
+      (cond
+        ((null frames)
+         (unless (and *running* (subscriber-alive s)) (return))
+         (sleep 0.02))
+        (t
+         (let ((bytes (if (null (rest frames)) (first frames)
+                          (concat-octets (nreverse frames)))))
+           (unless (subscriber-write s bytes)
+             (setf (subscriber-alive s) nil)
+             (return))))))))
+
 (defun broadcast (chunk)
-  "CHUNK is a complete SSE frame, e.g. \"data: {...}\\n\\n\"."
+  "CHUNK is a complete SSE frame, e.g. \"id: 1\\ndata: {...}\\n\\n\"."
   (when (plusp (length chunk))
     (let ((bytes (utf8-encode chunk)))
       (dolist (s (with-mutex (*subscribers-lock*) (copy-list *subscribers*)))
-        (unless (and (subscriber-alive s) (send-chunk s bytes))
-          (subscriber-drop s))))))
+        (when (subscriber-alive s) (subq-push s bytes))))))
 
 (defun publish (json)
-  (broadcast (format nil "data: ~a~2%" json)))
+  (broadcast (ring-frame (make-ring-entry (ring-push json) json))))
 
 ;;; ---- HTTP side ----------------------------------------------------
 
@@ -875,13 +1175,17 @@ es.onmessage = e => {
 es.onerror = () => { hdr.textContent = 'reconnecting...' };
 </script>")
 
+(defun json-string-of (x)
+  (with-output-to-string (s) (json-escape-string x s)))
+
 (defun status-json ()
-  (format nil "{\"running\":~a,\"endpoint\":~a,\"mention\":~a,\"subscribed\":~a,\"events\":~d,\"notifications\":~d,\"reconnects\":~d,\"bad_json\":~d,\"sse_clients\":~d}"
+  (format nil "{\"running\":~a,\"endpoint\":~a,\"mentions\":[~{~a~^,~}],\"subscribed\":~a,\"events\":~d,\"notifications\":~d,\"reconnects\":~d,\"bad_json\":~d,\"sse_clients\":~d,\"sse_dropped\":~d,\"last_event_id\":~d,\"silent_for\":~d}"
           (if *running* "true" "false")
-          (with-output-to-string (s) (json-escape-string *endpoint* s))
-          (with-output-to-string (s) (json-escape-string *mention* s))
-          (if *sub-id* "true" "false")
-          *events* *notifications* *reconnects* *bad-json* (subscriber-count)))
+          (json-string-of *endpoint*)
+          (mapcar #'json-string-of (mentions-list))
+          (if (subscribed-p) "true" "false")
+          *events* *notifications* *reconnects* *bad-json* (subscriber-count)
+          *sse-dropped* *last-event-id* (silent-for)))
 
 (defun send-response (stream status content-type body)
   (let ((bytes (utf8-encode body)))
@@ -895,7 +1199,46 @@ es.onerror = () => { hdr.textContent = 'reconnecting...' };
     (write-sequence bytes stream)
     (finish-output stream)))
 
-(defun handle-sse (stream)
+(defun http-headers (head)
+  "A downcased (name . value) alist from a request head."
+  (loop for line in (rest (split-lines head))
+        for p = (position #\: line)
+        when p
+          collect (cons (string-downcase (string-trim '(#\Space #\Tab #\Return)
+                                                      (subseq line 0 p)))
+                        (string-trim '(#\Space #\Tab #\Return) (subseq line (1+ p))))))
+
+(defun header (headers name)
+  (cdr (assoc name headers :test #'string=)))
+
+(defun query-int (target name default)
+  "?NAME=42 out of a request target, else DEFAULT."
+  (let* ((q (position #\? target))
+         (qs (and q (subseq target (1+ q))))
+         (hit (and qs (search (concatenate 'string name "=") qs))))
+    (if hit
+        (or (parse-integer qs :start (+ hit (length name) 1) :junk-allowed t) default)
+        default)))
+
+(defun silent-for ()
+  "Seconds since the last event, or -1 if none since start."
+  (if (plusp *last-event-time*) (- (get-universal-time) *last-event-time*) -1))
+
+(defun healthy-p ()
+  "Subscribed, and something arrived in the last minute."
+  (and *running* (subscribed-p)
+       (let ((s (silent-for))) (and (>= s 0) (< s 60)))))
+
+(defun health-json ()
+  (format nil "{\"ok\":~a,\"running\":~a,\"subscribed\":~a,\"silent_for\":~d,\"last_event_id\":~d}"
+          (if (healthy-p) "true" "false")
+          (if *running* "true" "false")
+          (if (subscribed-p) "true" "false")
+          (silent-for)
+          *last-event-id*))
+
+
+(defun handle-sse (stream &optional last-id)
   (write-sequence
    (utf8-encode (http-head "200 OK"
                            "Content-Type: text/event-stream; charset=utf-8"
@@ -904,20 +1247,30 @@ es.onerror = () => { hdr.textContent = 'reconnecting...' };
                            "Access-Control-Allow-Origin: *"
                            "X-Accel-Buffering: no"))
    stream)
-  (write-sequence (utf8-encode (format nil "retry: 1500~2%" ))
+  (write-sequence (utf8-encode (format nil "retry: 1500~2%"))
                   stream)
+  ;; Catch the client up from the ring before it joins the live list, so a
+  ;; replay cannot interleave with a live frame.
+  (let ((missed (if last-id (ring-since last-id) (ring-recent *replay-initial*))))
+    (when missed
+      (log* "replaying ~d event~:p from id ~a" (length missed) (or last-id 0))
+      (write-sequence
+       (utf8-encode (with-output-to-string (o)
+                       (dolist (e missed) (write-string (ring-frame e) o))))
+       stream)))
   (finish-output stream)
   (let ((me (subscriber-add stream)))
     (unwind-protect
-         ;; Idle loop: the client never speaks, so a read that answers :eof
-         ;; is exactly a disconnect.  Broadcasts happen from other threads.
-         (loop while (and *running* (subscriber-alive me))
-               do (handler-case
-                      (sb-sys:with-deadline (:seconds 30)
-                        (when (eq (read-byte stream nil :eof) :eof)
-                          (return)))
-                    (sb-sys:deadline-timeout () nil)
-                    (error () (return))))
+         ;; Idle loop: the client never speaks, so readability means a
+         ;; disconnect (or a pipelined request we ignore).  One-second polls,
+         ;; so both STOP-ALL and a vanished browser are noticed promptly.
+         (let ((fd (sb-sys:fd-stream-fd stream)))
+           (loop while (and *running* (subscriber-alive me))
+                 do (handler-case
+                        (when (sb-sys:wait-until-fd-usable fd :input 1)
+                          (when (eq (read-byte stream nil :eof) :eof)
+                            (return)))
+                      (error () (return)))))
       (subscriber-drop me))))
 
 (defun handle-request (client)
@@ -933,11 +1286,19 @@ es.onerror = () => { hdr.textContent = 'reconnecting...' };
                         (method (first words))
                         (target (second words))
                         (q (and target (position #\? target)))
-                        (path (if q (subseq target 0 q) target)))
+                        (path (if q (subseq target 0 q) target))
+                        (headers (http-headers head)))
                    (cond
                      ((null target) nil)
                      ((and (string= method "GET") (string= path "/events"))
-                      (handle-sse stream))
+                      (let ((last (header headers "last-event-id")))
+                        (handle-sse stream (and last (parse-integer last :junk-allowed t)))))
+                     ((and (string= method "GET") (string= path "/recent"))
+                      (send-response stream "200 OK" "application/json"
+                                     (recent-json (query-int target "n" 50))))
+                     ((and (string= method "GET") (string= path "/healthz"))
+                      (send-response stream (if (healthy-p) "200 OK" "503 Service Unavailable")
+                                     "application/json" (health-json)))
                      ((and (string= method "GET") (string= path "/status"))
                       (send-response stream "200 OK" "application/json" (status-json)))
                      ((and (string= method "GET") (member path '("/" "/index.html") :test #'string=))
@@ -958,15 +1319,20 @@ last newline counts as a line too (that was a bug once)."
     (nreverse out)))
 
 (defun accept-loop (sock)
-  (loop while *running*
-        do (handler-case
-               (let ((client (sb-bsd-sockets:socket-accept sock)))
-                 (ignore-errors (setf (sb-bsd-sockets:sockopt-tcp-nodelay client) t))
-                 (spawn "chain-radar-sse-client" (lambda () (handle-request client))))
-             (error (e)
-               (unless *running* (return))
-               (log* "accept error: ~a" e)
-               (sleep 0.5)))))
+  ;; WAIT-UNTIL-FD-USABLE first: a bare SOCKET-ACCEPT parks in a syscall that
+  ;; neither a closed listener nor a deadline interrupts, and STOP-ALL would
+  ;; have to wait for it.  Half a second of poll is free.
+  (let ((fd (sb-bsd-sockets:socket-file-descriptor sock)))
+    (loop while *running*
+          do (handler-case
+                 (when (sb-sys:wait-until-fd-usable fd :input 0.5)
+                   (let ((client (sb-bsd-sockets:socket-accept sock)))
+                     (ignore-errors (setf (sb-bsd-sockets:sockopt-tcp-nodelay client) t))
+                     (spawn "chain-radar-sse-client" (lambda () (handle-request client)))))
+               (error (e)
+                 (unless *running* (return))
+                 (log* "accept error: ~a" e)
+                 (sleep 0.5))))))
 
 (defun heartbeat-loop ()
   (loop while *running*
@@ -987,24 +1353,42 @@ last newline counts as a line too (that was a bug once)."
 
 (defun running-p () (and *running* t))
 
-(defun start-all (&optional (port 8080))
+(defun start-all (&optional port)
   "Start the radar: subscribe to Solana logs and fan them out as SSE on PORT.
-Idempotent -- an already running radar is stopped first. Returns PORT."
-  (stop-all)
-  (setf *random-state* (sb-ext:seed-random-state t))
-  (setf *port* port *sub-id* nil *events* 0 *notifications* 0
-        *reconnects* 0 *bad-json* 0 *pongs* 0)
-  (let ((sock (open-listener port)))
-    (setf *listener* sock *running* t)
-    (spawn "chain-radar-accept" (lambda () (accept-loop sock)))
-    (spawn "chain-radar-heartbeat" #'heartbeat-loop)
-    (spawn "chain-radar-client" #'client-loop)
-    (log* "radar up: http://127.0.0.1:~d/events  ->  ~a" port *endpoint*)
-    port))
+PORT defaults to $RADAR_PORT, then *PORT* (8080); every other knob reads its
+RADAR_* variable first (see ENV-CONFIG).  Idempotent -- an already running
+radar is stopped first.  Returns PORT."
+  (env-config)
+  (let ((port (or port *port*)))
+    (stop-all)
+    (setf *random-state* (sb-ext:seed-random-state t))
+    (reset-subscriptions)
+    (setf *port* port *events* 0 *notifications* 0
+          *reconnects* 0 *bad-json* 0 *pongs* 0 *sse-dropped* 0)
+    (ring-init)
+    (let ((sock (open-listener port)))
+      (setf *listener* sock *running* t)
+      (spawn "chain-radar-accept" (lambda () (accept-loop sock)))
+      (spawn "chain-radar-heartbeat" #'heartbeat-loop)
+      (spawn "chain-radar-client" #'client-loop)
+      (log* "radar up: http://127.0.0.1:~d/events  ->  ~a" port *endpoint*)
+      port)))
+
+(defun radar-threads ()
+  "Every live thread this module owns, except the caller."
+  (let ((me sb-thread:*current-thread*))
+    (remove-if-not (lambda (th)
+                     (and (typep th 'sb-thread:thread)
+                          (not (eq th me))
+                          (let ((name (sb-thread:thread-name th)))
+                            (and name (search "chain-radar" name)))))
+                   (sb-thread:list-all-threads))))
 
 (defun stop-all ()
   "Stop every thread and close every socket.  Safe to call when idle, and
-safe to call twice: teardown happens even if RUNNING is already NIL."
+safe to call twice: teardown happens even if RUNNING is already NIL.  The
+whole join waits at most a few seconds -- a straggler is reported, not
+awaited forever."
   (setf *running* nil)
   (let ((tr (current-transport)))
     (when tr
@@ -1014,17 +1398,26 @@ safe to call twice: teardown happens even if RUNNING is already NIL."
   (when *listener*
     (ignore-errors (sb-bsd-sockets:socket-close *listener*))
     (setf *listener* nil))
-  (dolist (s (with-mutex (*subscribers-lock*) (copy-list *subscribers*)))
-    (ignore-errors (close (subscriber-stream s) :abort t)))
-  (with-mutex (*subscribers-lock*) (setf *subscribers* '()))
-  (let ((me sb-thread:*current-thread*))
-    (dolist (th (sb-thread:list-all-threads))
-      (when (and (typep th 'sb-thread:thread)
-                 (not (eq th me))
-                 (let ((name (sb-thread:thread-name th)))
-                   (and name (search "chain-radar" name))))
-        (ignore-errors (sb-thread:join-thread th :timeout 5 :default nil)))))
-  (setf *sub-id* nil)
+  ;; Tell the writers first, close second, so none of them is parked in a
+  ;; blocking write while we wait for it.
+  (let ((subs (with-mutex (*subscribers-lock*)
+                (prog1 (copy-list *subscribers*) (setf *subscribers* '())))))
+    (dolist (s subs)
+      (setf (subscriber-alive s) nil)
+      (ignore-errors (close (subscriber-stream s) :abort t))))
+  (let ((deadline (+ (get-internal-real-time)
+                     (* 5 internal-time-units-per-second))))
+    (dolist (th (radar-threads))
+      (let ((left (/ (- deadline (get-internal-real-time))
+                        internal-time-units-per-second)))
+        (when (plusp left)
+          (ignore-errors (sb-thread:join-thread th :timeout left :default nil)))))
+    (let ((stragglers (radar-threads)))
+      (when stragglers
+        (log* "stop-all left ~d thread~:p: ~{~a~^, ~}"
+              (length stragglers)
+              (mapcar (lambda (th) (or (sb-thread:thread-name th) "?")) stragglers)))))
+  (reset-subscriptions)
   (log* "radar down")
   (values))
 
@@ -1033,8 +1426,12 @@ safe to call twice: teardown happens even if RUNNING is already NIL."
   (list :running *running*
         :port *port*
         :endpoint *endpoint*
+        :mentions (mentions-list)
+        :last-event-id *last-event-id*
+        :silent-for (silent-for)
+        :sse-dropped *sse-dropped*
         :mention *mention*
-        :subscribed (and *sub-id* t)
+        :subscribed (subscribed-p)
         :connected (and (current-transport) t)
         :events *events*
         :notifications *notifications*
