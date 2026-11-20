@@ -62,7 +62,8 @@ mints configured this is "the one named in the logs, else the first").
 | path | what |
 |---|---|
 | `GET /events` | `text/event-stream`: `id:` + `data:` per event, `: hb <ts>` every 15 s, `retry: 1500`. Send `Last-Event-ID` (browsers do it alone) to replay the gap; a client without it gets the last 200 events. |
-| `GET /recent?n=50` | the ring as one JSON document: `{"events":[{…,"id":8123}]}` |
+| `GET /recent?n=50` | the ring as one JSON document: `{"events":[{…,"id":8123}]}`; `&unit=armor` (or `air`, `infantry`) keeps one classification |
+| `GET /metrics` | Prometheus text: `radar_events_total`, `radar_events_by_unit_total{unit=…}`, `radar_reconnects_total`, `radar_bad_json_total`, `radar_sse_clients`, `radar_sse_dropped_total`, `radar_last_event_id`, `radar_silent_seconds`, `radar_ring_used`, `radar_running`, `radar_uptime_seconds` |
 | `GET /status` | counters: `running`, `endpoint`, `mentions`, `subscribed`, `events`, `notifications`, `reconnects`, `bad_json`, `sse_clients`, `sse_dropped`, `last_event_id`, `silent_for` |
 | `GET /healthz` | 200 when subscribed and something arrived in the last 60 s, else 503 — for a supervisor |
 | `GET /` | a browser page that reads the stream and shows the units live |
@@ -134,14 +135,50 @@ RADAR_PORT=9000 RADAR_MENTIONS='EPjF…TDt1v,So111…112' RADAR_VERBOSE=0 \
 ## Tests
 
 ```sh
-sbcl --script chain-radar-test.lisp     # 56 assertions, no network, exit 1 on failure
+sbcl --script chain-radar-test.lisp     # 67 assertions, no network, exit 1 on failure
 ```
 
 Covers the classifier limits, compute-unit parsing, the notification → event
 path (both units), eight malformed-JSON shapes, escaping round-trips, the
-replay ring's window, the subscriber queue's drop-oldest rule, HTTP header and
-query parsing, multi-mint subscriptions and `RADAR_*` configuration.
+replay ring's window and unit filter, the subscriber queue's drop-oldest
+rule, HTTP header, query and `unit=` parsing, the Prometheus exposition, and
+`RADAR_*` configuration.
 `.github/workflows/test.yml` runs the compile and the suite on every push.
+
+## Deployment
+
+Container (SBCL, openssl and curl on `debian:bookworm-slim`, non-root, a
+`HEALTHCHECK` on `/healthz`):
+
+```sh
+docker build -t chain-radar .
+docker run -d -p 8080:8080 --name radar chain-radar
+```
+
+systemd (the unit's header comment lists the four commands):
+
+```sh
+sudo systemctl enable --now chain-radar
+systemctl status chain-radar
+journalctl -u chain-radar -f
+```
+
+Both read the same `RADAR_*` variables; neither needs a Lisp edit.
+
+## Which subscription? (measured)
+
+`tools/measure-subscriptions.lisp` sends the same mention filter twice and
+counts what comes back:
+
+| method | 20 s | payload | result |
+|---|---|---|---|
+| `logsSubscribe {"mentions":[mint]}` | 2,500–6,600 notifications | 9–21 MB (460 kB/s – 1 MB/s) | works on the public endpoint |
+| `blockSubscribe {"mentionsAccountOrProgram":mint}` | 0 | — | `-32601 Method not found` on `api.mainnet-beta` |
+
+So the radar keeps `logsSubscribe`: it is the finest filter the protocol
+offers (one address, or `all`), and `blockSubscribe` — whole blocks with full
+transactions, an order of magnitude more bytes — needs a provider that enables
+it. The seam is small: `*endpoint*`, `send-subscribe` and `notification->event`.
 
 ## Limits
 
@@ -154,6 +191,10 @@ query parsing, multi-mint subscriptions and `RADAR_*` configuration.
   subscriptions; one failing mint leaves the others running.
 - If the ring overflows between a client's disconnect and its reconnect, the
   replay is short rather than exact.
+- `blockSubscribe` needs a provider that enables it; the public endpoint
+  answers `Method not found` (measured, see above).
+- One SSE thread per client: thousands of clients would want a shared writer,
+  not thousands of threads.
 
 ## Files
 
@@ -161,7 +202,10 @@ query parsing, multi-mint subscriptions and `RADAR_*` configuration.
 |---|---|
 | `chain-radar.lisp` | everything: transport, JSON, classifier, ring, SSE server, lifecycle |
 | `chain-radar-test.lisp` | the assertions above |
-| `guide/` | an Archify explainer page (`guide.html`, generated) with its JSON diagram specs and `guide-src/build-guide.mjs`; the page itself is not committed |
+| `Dockerfile`, `.dockerignore` | `docker build -t chain-radar .` then run with `-p 8080:8080` |
+| `deploy/chain-radar.service` | systemd unit: restart on failure, hardened, env file |
+| `tools/measure-subscriptions.lisp` | the upstream comparison (see below) |
+| `guide/` | local only, ignored by git: the Archify explainer page with its diagram specs and `build-guide.mjs` |
 | `LICENSE` | MIT |
 
 ## Verified against live mainnet
@@ -177,4 +221,7 @@ query parsing, multi-mint subscriptions and `RADAR_*` configuration.
   reaped when it closed.
 - `stop-all` returns in 1.00 s with a live SSE client attached, leaving one
   thread (main) and no children.
-- Compiles with no warnings under SBCL 2.6.6; 56 checks pass.
+- Compiles with no warnings under SBCL 2.6.6; 67 checks pass; CI is green.
+- `/metrics` scraped by hand: counters and unit labels agree with `/status`.
+- `/recent?n=3&unit=air` returned only `air` events; `unit=armor` only armor.
+- `Last-Event-ID: 82948` — the first replayed frame was 82949, in order.

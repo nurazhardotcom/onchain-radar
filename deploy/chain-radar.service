@@ -1,0 +1,43 @@
+# /etc/systemd/system/chain-radar.service
+#
+#   sudo useradd --system --home /opt/chain-radar --shell /usr/sbin/nologin radar
+#   sudo cp chain-radar.lisp /opt/chain-radar/
+#   sudo cp deploy/chain-radar.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now chain-radar
+#
+# Knobs come from the environment file; every RADAR_* name in the README works.
+[Unit]
+Description=chain-radar: Solana log radar on :8080
+Documentation=https://github.com/nurazhardotcom/onchain-radar
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=radar
+Group=radar
+WorkingDirectory=/opt/chain-radar
+EnvironmentFile=-/etc/chain-radar.env
+Environment=RADAR_VERBOSE=0
+ExecStart=/usr/bin/sbcl --non-interactive \
+  --load /opt/chain-radar/chain-radar.lisp \
+  --eval "(radar:start-all 8080)" \
+  --eval "(loop (sleep 3600))"
+Restart=always
+RestartSec=5
+# SBCL starts three radar threads; a clean stop takes about a second
+TimeoutStopSec=20
+KillSignal=SIGTERM
+
+# a daemon that only needs to read its own code and reach the network
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadOnlyPaths=/opt/chain-radar
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

@@ -12,9 +12,12 @@
 ;;;;
 ;;;;   (chain-radar:stop-all)
 ;;;;
-;;;;   curl -s  localhost:8080/status   ; counters, as JSON
-;;;;   curl -N  localhost:8080/events   ; the stream: data: {...} per event
-;;;;   open     http://127.0.0.1:8080/  ; same stream, live in a browser
+;;;;   curl -s   localhost:8080/status    ; counters, as JSON
+;;;;   curl -N   localhost:8080/events    ; the stream: data: {...} per event
+;;;;   curl -s   localhost:8080/metrics   ; the same numbers for Prometheus
+;;;;   curl -s  'localhost:8080/recent?n=50&unit=armor'
+;;;;   curl -si  localhost:8080/healthz   ; 200 healthy, 503 silent
+;;;;   open      http://127.0.0.1:8080/   ; same stream, live in a browser
 ;;;;
 ;;;;   Wire format, one event per line (the id is the SSE Last-Event-ID):
 ;;;;     id: 8123
@@ -67,7 +70,8 @@
                     publish split-lines stop-all silent-for healthy-p
                     health-json ring-since ring-recent ring-frame recent-json
                     http-headers header query-int json-string-of
-                    subscriber-writer subq-push subq-pop))
+                    subscriber-writer subq-push subq-pop
+                    metrics-text ring-used query-param healthy-p subscriber-count))
 
 ;;; ===================================================================
 ;;; 0. knobs
@@ -799,7 +803,8 @@ Returns (values json unit depth blocked sig mint)."
 ;; Counters are FIXNUM globals: ATOMIC-INCF needs a proclaim'd type, and
 ;; every thread touches them.
 (declaim (type fixnum *events* *reconnects* *bad-json* *notifications* *pongs*
-                     *last-event-id* *last-event-time* *sse-dropped*))
+                     *last-event-id* *last-event-time* *sse-dropped*
+                     *unit-infantry* *unit-armor* *unit-air* *started-at*))
 (sb-ext:defglobal *events* 0)
 (sb-ext:defglobal *reconnects* 0)
 (sb-ext:defglobal *bad-json* 0)
@@ -808,6 +813,11 @@ Returns (values json unit depth blocked sig mint)."
 (sb-ext:defglobal *last-event-id* 0)
 (sb-ext:defglobal *last-event-time* 0)
 (sb-ext:defglobal *sse-dropped* 0)
+;; Per-unit tallies and the start instant: what /metrics publishes.
+(sb-ext:defglobal *unit-infantry* 0)
+(sb-ext:defglobal *unit-armor* 0)
+(sb-ext:defglobal *unit-air* 0)
+(sb-ext:defglobal *started-at* 0)
 
 (defun current-transport ()
   (with-mutex (*transport-lock*) *transport*))
@@ -848,6 +858,12 @@ address, so watching several mints means several subscriptions."
              (>= (subscription-count) (length (mentions-list))))
     (setf *last-event-time* (get-universal-time))))
 
+(defun count-unit (unit)
+  "Tally one forwarded event.  Only the reader thread calls this."
+  (cond ((string= unit "armor") (incf *unit-armor*))
+        ((string= unit "air") (incf *unit-air*))
+        (t (incf *unit-infantry*))))
+
 (defun dispatch-text (text)
   "One WebSocket text message in; classification out."
   (count* *notifications*)
@@ -861,8 +877,9 @@ address, so watching several mints means several subscriptions."
                  (notification->event msg (gethash (jget (jget msg "params") "subscription")
                                                    *subs*))
                (when json
-                 (publish json)
+                 (publish json unit)
                  (count* *events*)
+                 (count-unit unit)
                  (when *verbose*
                    (log* "~a depth=~d ~a ~a ~a" unit depth
                          (if blocked "blocked" "ok     ")
@@ -977,7 +994,9 @@ to stop.  Returns the keyword saying which."
 ;;; Every published event gets an id and a slot; a reconnecting SSE client
 ;;; names the last id it saw and gets the rest, as long as the ring holds it.
 
-(defstruct (ring-entry (:constructor make-ring-entry (id json))) id json)
+(defstruct (ring-entry (:constructor make-ring-entry (id json &optional unit)))
+  id json
+  (unit nil))                      ; "infantry" | "armor" | "air", for /recent?unit=
 
 (defvar *ring* #())
 (defvar *ring-head* 0)
@@ -989,12 +1008,12 @@ to stop.  Returns the keyword saying which."
           *last-event-id* 0
           *last-event-time* 0)))
 
-(defun ring-push (json)
+(defun ring-push (json &optional unit)
   "File JSON under the next id; return the id."
   (with-mutex (*ring-lock*)
     (let ((id (incf *last-event-id*))
           (n (length *ring*)))
-      (setf (aref *ring* *ring-head*) (make-ring-entry id json)
+      (setf (aref *ring* *ring-head*) (make-ring-entry id json unit)
             *ring-head* (mod (1+ *ring-head*) n)
             *last-event-time* (get-universal-time))
       id)))
@@ -1018,21 +1037,29 @@ to stop.  Returns the keyword saying which."
   "One SSE frame: id, then data."
   (format nil "id: ~d~%data: ~a~2%" (ring-entry-id e) (ring-entry-json e)))
 
-(defun recent-json (n)
-  "The ring's last N events, each with its id: {\"events\":[{\"id\":..,..}]}"
-  (with-output-to-string (o)
-    (write-string "{\"events\":[" o)
-    (loop for e in (ring-recent n)
-          for first = t then nil
-          do (unless first (write-char #\, o))
-             (let ((m (nth-value 0 (json-parse (ring-entry-json e)))))
-               (if (hash-table-p m)
-                   (progn (setf (gethash "id" m) (ring-entry-id e))
-                          (json-render m o))
-                   (progn (format o "{\"id\":~d,\"event\":" (ring-entry-id e))
-                          (write-string (ring-entry-json e) o)
-                          (write-char #\} o)))))
-    (write-string "]}" o)))
+(defun recent-json (n &optional unit)
+  "The ring's last N events, each with its id, optionally just one unit.
+\"unit\" is the classifier's word: infantry, armor or air."
+  (let* ((want (and unit (string-downcase unit)))
+         (all (remove-if-not (lambda (e) (or (null want) (equal want (ring-entry-unit e))))
+                              (ring-entries)))
+         (k (min (max n 0) (length all)))
+         (picked (subseq all (- (length all) k))))
+    (with-output-to-string (o)
+      (write-string "{\"events\":[" o)
+      (let ((sep ""))
+        (loop for e in picked
+              when (or (null want) (equal want (ring-entry-unit e)))
+                do (write-string sep o)
+                   (setf sep ",")
+               (let ((m (nth-value 0 (json-parse (ring-entry-json e)))))
+                 (if (hash-table-p m)
+                     (progn (setf (gethash "id" m) (ring-entry-id e))
+                            (json-render m o))
+                     (progn (format o "{\"id\":~d,\"event\":" (ring-entry-id e))
+                            (write-string (ring-entry-json e) o)
+                            (write-char #\} o))))))
+        (write-string "]}" o))))
 
 ;;; ---- subscribers: a queue and a writer thread each -------------------
 ;;; Publishing never writes; it enqueues.  A browser that stops reading fills
@@ -1123,8 +1150,8 @@ empty it sleeps 20ms, so a slow client costs latency and never the publisher."
       (dolist (s (with-mutex (*subscribers-lock*) (copy-list *subscribers*)))
         (when (subscriber-alive s) (subq-push s bytes))))))
 
-(defun publish (json)
-  (broadcast (ring-frame (make-ring-entry (ring-push json) json))))
+(defun publish (json &optional unit)
+  (broadcast (ring-frame (make-ring-entry (ring-push json unit) json unit))))
 
 ;;; ---- HTTP side ----------------------------------------------------
 
@@ -1155,8 +1182,9 @@ empty it sleeps 20ms, so a slow client costs latency and never the publisher."
  .air .unit{color:#7ec8ff}.armor .unit{color:#ffc86b}.infantry .unit{color:#8ee98a}
  .meta{color:#5c6b80}.sig{color:#8fa3bf;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
  #hdr{color:#5c6b80;margin-bottom:10px}
+ #nav{margin-bottom:8px} #nav a{color:#7ec8ff;text-decoration:none;margin-right:14px}
 </style>
-<h1>chain-radar</h1><div id=hdr>connecting...</div><ul id=log></ul>
+<h1>chain-radar</h1><div id=nav><a href=/status>/status</a><a href='/recent?n=100'>/recent</a><a href='/recent?n=100&unit=armor'>armor only</a><a href=/metrics>/metrics</a><a href=/healthz>/healthz</a></div><div id=hdr>connecting...</div><ul id=log></ul>
 <script>
 const log = document.getElementById('log'), hdr = document.getElementById('hdr'), es = new EventSource('/events');
 let n = 0;
@@ -1187,6 +1215,54 @@ es.onerror = () => { hdr.textContent = 'reconnecting...' };
           *events* *notifications* *reconnects* *bad-json* (subscriber-count)
           *sse-dropped* *last-event-id* (silent-for)))
 
+(defun metrics-text ()
+  "Prometheus text exposition (version 0.0.4): counters, gauges, one line
+per unit.  Scrape it with Caddy, Grafana Agent, or curl in a CronJob."
+  (flet ((metric (name type help value &optional labels)
+           (format nil "# HELP radar_~a ~a~%# TYPE radar_~a ~a~%radar_~a~@[{~a}~] ~a~%"
+                   name help name type name labels value)))
+    (with-output-to-string (o)
+      (write-string (metric "events_total" "counter"
+                            "Classified notifications forwarded to subscribers."
+                            *events*) o)
+      (dolist (pair '(("infantry" *unit-infantry*) ("armor" *unit-armor*)
+                      ("air" *unit-air*)))
+        (write-string (metric "events_by_unit_total" "counter"
+                              "Forwarded events, split by classification."
+                              (symbol-value (second pair))
+                              (format nil "unit=\"~a\"" (first pair)))
+                      o))
+      (write-string (metric "notifications_total" "counter"
+                            "WebSocket text messages received, good or bad."
+                            *notifications*) o)
+      (write-string (metric "reconnects_total" "counter"
+                            "Upstream reconnects attempted."
+                            *reconnects*) o)
+      (write-string (metric "bad_json_total" "counter"
+                            "Messages or notifications that failed to parse."
+                            *bad-json*) o)
+      (write-string (metric "sse_clients" "gauge"
+                            "Subscribers attached to /events right now."
+                            (subscriber-count)) o)
+      (write-string (metric "sse_dropped_total" "counter"
+                            "Frames a subscriber lost to its own backpressure."
+                            *sse-dropped*) o)
+      (write-string (metric "last_event_id" "gauge"
+                            "Id of the newest event in the ring."
+                            *last-event-id*) o)
+      (write-string (metric "silent_seconds" "gauge"
+                            "Seconds since the last event, -1 if none yet."
+                            (silent-for)) o)
+      (write-string (metric "ring_used" "gauge"
+                            "Events held for replay (capacity is ring_size)."
+                            (ring-used)) o)
+      (write-string (metric "running" "gauge"
+                            "1 while the radar is serving, else 0."
+                            (if (healthy-p) 1 0)) o)
+      (write-string (metric "uptime_seconds" "counter"
+                            "Seconds since the last start-all."
+                            (if (plusp *started-at*)
+                                (- (get-universal-time) *started-at*) 0)) o))))
 (defun send-response (stream status content-type body)
   (let ((bytes (utf8-encode body)))
     (write-sequence
@@ -1219,6 +1295,19 @@ es.onerror = () => { hdr.textContent = 'reconnecting...' };
     (if hit
         (or (parse-integer qs :start (+ hit (length name) 1) :junk-allowed t) default)
         default)))
+
+(defun query-param (target name)
+  "The raw value of ?NAME=..., or NIL."
+  (let* ((q (position #\? target))
+         (qs (and q (subseq target (1+ q))))
+         (hit (and qs (search (concatenate 'string name "=") qs))))
+    (when hit
+      (let* ((start (+ hit (length name) 1))
+             (end (or (position #\& qs :start start) (length qs))))
+        (subseq qs start end)))))
+
+(defun ring-used ()
+  (with-mutex (*ring-lock*) (count-if #'identity *ring*)))
 
 (defun silent-for ()
   "Seconds since the last event, or -1 if none since start."
@@ -1295,7 +1384,12 @@ es.onerror = () => { hdr.textContent = 'reconnecting...' };
                         (handle-sse stream (and last (parse-integer last :junk-allowed t)))))
                      ((and (string= method "GET") (string= path "/recent"))
                       (send-response stream "200 OK" "application/json"
-                                     (recent-json (query-int target "n" 50))))
+                                     (recent-json (query-int target "n" 50)
+                                                  (query-param target "unit"))))
+                     ((and (string= method "GET") (string= path "/metrics"))
+                      (send-response stream "200 OK"
+                                     "text/plain; version=0.0.4; charset=utf-8"
+                                     (metrics-text)))
                      ((and (string= method "GET") (string= path "/healthz"))
                       (send-response stream (if (healthy-p) "200 OK" "503 Service Unavailable")
                                      "application/json" (health-json)))
@@ -1364,7 +1458,9 @@ radar is stopped first.  Returns PORT."
     (setf *random-state* (sb-ext:seed-random-state t))
     (reset-subscriptions)
     (setf *port* port *events* 0 *notifications* 0
-          *reconnects* 0 *bad-json* 0 *pongs* 0 *sse-dropped* 0)
+          *reconnects* 0 *bad-json* 0 *pongs* 0 *sse-dropped* 0
+          *unit-infantry* 0 *unit-armor* 0 *unit-air* 0
+          *started-at* (get-universal-time))
     (ring-init)
     (let ((sock (open-listener port)))
       (setf *listener* sock *running* t)

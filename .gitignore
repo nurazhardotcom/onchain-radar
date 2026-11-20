@@ -1,9 +1,6 @@
-# The explainer page is generated -- 4.3 MB of inlined assets, rebuilt on
-# demand.  Its sources are kept: guide/guide.json, guide/guide-src/*.json,
-# guide/guide-src/build-guide.mjs (previews are throwaway renders).
-/guide/guide.html
-/guide/guide.delivery.json
-/guide/guide-src/preview/
+# `guide/` is the author's own study copy of the Archify explainer page and its
+# diagram sources: local only, never part of the image that gets deployed.
+/guide/
 
 # SBCL build junk
 *.fasl

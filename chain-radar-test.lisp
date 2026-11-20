@@ -137,7 +137,10 @@ d"))
 
 (let ((*ring-size* 4))
   (ring-init)
-  (loop for i from 1 to 6 do (ring-push (format nil "{\"n\":~d}" i)))
+  (loop for i from 1 to 6
+        do (ring-push (format nil "{\"n\":~d,\"unit\":\"~a\"}" i
+                              (if (evenp i) "armor" "air"))
+                      (if (evenp i) "armor" "air")))
   (check-equal "ring-since returns only what is newer"
                (mapcar #'ring-entry-id (ring-since 3)) '(4 5 6))
   (check-equal "ring-since ignores the far past"
@@ -145,11 +148,51 @@ d"))
   (check-equal "ring-recent is a tail" (mapcar #'ring-entry-id (ring-recent 2)) '(5 6))
   (check "ssE frame carries the id"
          (let ((f (ring-frame (car (ring-recent 1)))))
-           (and (search "id: 6" f) (search "data: {\"n\":6}" f))))
+           (and (search "id: 6" f) (search "data: {\"n\":6,\"unit\":\"armor\"}" f))))
   (check "recent-json is valid JSON with ids"
          (multiple-value-bind (v ok) (json-parse (recent-json 2))
-           (and ok (= (length (jget v "events")) 2)))))
+           (and ok (= (length (jget v "events")) 2))))
+  (check-equal "recent?unit= keeps one classification"
+               (mapcar (lambda (e) (gethash "n" e))
+                       (coerce (jget (json-parse (recent-json 10 "armor")) "events")
+                               'list))
+               '(4 6))
+  (check-equal "recent?unit= is case-insensitive"
+               (length (jget (json-parse (recent-json 10 "ARMOR")) "events")) 2)
+  (check-equal "n counts the filtered events, not the tail"
+               (mapcar (lambda (e) (gethash "n" e))
+                       (coerce (jget (json-parse (recent-json 1 "air")) "events") 'list))
+               '(5))
+  (check-equal "recent?unit=unknown is empty, not an error"
+               (length (jget (json-parse (recent-json 10 "tank")) "events")) 0))
 (ring-init)
+
+;;; ---- /metrics -------------------------------------------------------
+
+;; the counters are global lexical variables (SB-EXT:DEFGLOBAL), so they are
+;; assigned, not LET-bound; the process exits when this file is done.
+(let ((m (progn (setf *events* 7 *unit-armor* 3 *unit-air* 2 *unit-infantry* 2
+                      *notifications* 9 *bad-json* 1 *sse-dropped* 0
+                      *last-event-id* 7
+                      *started-at* (- (get-universal-time) 30))
+                 (metrics-text))))
+    (check "metrics name every counter with its type"
+           (every (lambda (n) (search (format nil "# TYPE radar_~a " n) m))
+                  '("events_total" "reconnects_total" "bad_json_total"
+                    "sse_clients" "uptime_seconds")))
+    (check "unit counters carry a label"
+           (and (search "radar_events_by_unit_total{unit=\"armor\"} 3" m)
+                (search "radar_events_by_unit_total{unit=\"air\"} 2" m)))
+    (check "no line is malformed"
+           (every (lambda (line)
+                    (or (eql 0 (length line))
+                        (eql (char line 0) #\#)
+                        (find #\Space line)))
+                  (split-lines m)))
+    (check "uptime is a number of seconds"
+           (search "radar_uptime_seconds 30" m))
+    (check "silence of -1 is published as -1"
+           (search "radar_silent_seconds -1" m)))
 
 ;;; ---- the subscriber queue drops the oldest, never the publisher ----
 
@@ -171,6 +214,12 @@ Last-Event-ID: 41
                (header headers "last-event-id") "41")
   (check-equal "query-int reads the parameter" (query-int "/recent?n=7" "n" 50) 7)
   (check-equal "query-int falls back" (query-int "/recent" "n" 50) 50)
+  (check-equal "query-param reads a word, not a number"
+               (query-param "/recent?n=7&unit=armor" "unit") "armor")
+  (check-equal "query-param stops at the next parameter"
+               (query-param "/recent?unit=armor&n=7" "unit") "armor")
+  (check-equal "query-param answers NIL when absent"
+               (query-param "/recent?n=7" "unit") nil)
   (check-equal "the first line splits into method and path"
                (subseq (split-words (first (split-lines head))) 0 2)
                '("GET" "/recent?n=7")))
