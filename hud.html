@@ -75,6 +75,10 @@
   #rows .b{text-align:right; font-size:9.5px; letter-spacing:.1em; color:#324356}
   #rows .b.on{color:var(--blocked)}
 
+  #note{display:none; padding:5px 16px; font-size:10.5px; letter-spacing:.1em;
+    background:rgba(90,58,18,.22); color:#ffcf7a; border-bottom:1px solid #3a2a12}
+  #note.on{display:block}
+  #note code{color:#ffe6b3}
   footer{display:flex; gap:16px; padding:6px 16px; border-top:1px solid var(--line);
     font-size:10px; letter-spacing:.14em; color:#42556a}
   footer b{color:#7d93aa; font-weight:500}
@@ -101,6 +105,8 @@
       <div class="c blocked"><label>BLOCKED</label><b id="cBlk">0</b></div>
     </div>
   </header>
+
+  <div id="note"></div>
 
   <main>
     <div id="stage">
@@ -445,18 +451,36 @@
     feed(ev);
   }
 
-  let es = null;
+  // Served by the radar, "/events" is the same origin.  Opened straight from
+  // disk there is no origin at all, so talk to the local port; ?endpoint= wins.
+  const FROM_DISK = location.protocol === "file:";
+  const ENDPOINT = new URLSearchParams(location.search).get("endpoint") ||
+                   (FROM_DISK ? "http://127.0.0.1:8080/events" : "/events");
+  if (FROM_DISK) {
+    const note = document.getElementById("note");
+    note.className = "on";
+    note.innerHTML = "opened from disk · streaming from <code>" + ENDPOINT +
+      "</code> · the page the radar serves is <code>http://127.0.0.1:8080/</code>";
+  }
+
+  let es = null, everOpened = false;
 
   function connect() {
     if (es) { try { es.close(); } catch (_) {} }
     setStatus("idle", "CONNECTING");
-    es = new EventSource("/events");
+    es = new EventSource(ENDPOINT);
 
-    es.onopen = function () { setStatus("connected", "CONNECTED"); };
+    es.onopen = function () { everOpened = true; setStatus("connected", "CONNECTED"); };
     es.onmessage = function (m) { onEvent(m.data); };
     es.onerror = function () {
       // EventSource retries on its own; say so instead of guessing
       setStatus("reconnecting", "RECONNECTING");
+      if (!everOpened) {
+        const note = document.getElementById("note");
+        note.className = "on";
+        note.innerHTML = "no stream at <code>" + ENDPOINT + "</code> — is the radar running? " +
+          "<code>sbcl --load chain-radar.lisp --eval '(radar:start-all 8080)'</code>";
+      }
     };
   }
 
