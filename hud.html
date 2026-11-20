@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>chain-radar · tactical HUD</title>
+<title>chain-radar · the street</title>
 <style>
   :root{
     --bg:#070a0f; --ink:#c9d6e6; --dim:#5f7288; --line:#16202d;
@@ -21,9 +21,14 @@
     font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
     overflow:hidden;
   }
-  #app{display:grid; grid-template-rows:auto 1fr auto; height:100%}
+  /* fixed to the viewport: a nested 100% chain can collapse under an
+     emulated or embedded viewport and leave a black band below the street */
+  /* flex, not grid: `main` takes exactly the space left between the bars,
+     and the canvas' percentage height then has a definite box to fill */
+  #app{position:fixed; inset:0; display:flex; flex-direction:column}
 
   header{
+    flex:0 0 auto;
     display:flex; align-items:center; gap:18px; flex-wrap:wrap;
     padding:10px 16px; border-bottom:1px solid var(--line);
     background:linear-gradient(180deg,rgba(16,28,40,.9),rgba(7,10,15,.6));
@@ -33,7 +38,7 @@
 
   #status{display:flex; align-items:center; gap:8px; padding:3px 10px 3px 8px;
     border:1px solid var(--line); border-radius:999px; font-size:11px; letter-spacing:.14em}
-  #status i{width:7px; height:7px; border-radius:50%; background:#5f7288; box-shadow:0 0 0 0 rgba(0,0,0,0)}
+  #status i{width:7px; height:7px; border-radius:50%; background:#5f7288}
   #status[data-state="connected"]{border-color:#1d4a3a; color:#7ff0c0}
   #status[data-state="connected"] i{background:var(--infantry); animation:pulse 1.6s infinite}
   #status[data-state="reconnecting"]{border-color:#5a3a12; color:#ffcf7a}
@@ -53,10 +58,21 @@
   .c.air b{color:var(--air)}           .c.air::after{background:var(--air)}
   .c.blocked b{color:var(--blocked)}   .c.blocked::after{background:var(--blocked)}
 
-  main{display:grid; grid-template-columns:1fr 320px; min-height:0}
+  #note{display:none; padding:5px 16px; font-size:10.5px; letter-spacing:.1em;
+    background:rgba(90,58,18,.22); color:#ffcf7a; border-bottom:1px solid #3a2a12}
+  #note.on{display:block}
+  #note code{color:#ffe6b3}
+
+  main{flex:1 1 auto; display:grid; grid-template-columns:1fr 320px; min-height:0}
   #stage{position:relative; min-width:0; min-height:0}
-  canvas{display:block; width:100%; height:100%}
-  #hint{position:absolute; left:14px; bottom:12px; color:#4b5c70; font-size:10.5px; letter-spacing:.12em}
+  /* absolute, or a percentage height resolves against the canvas' own
+     intrinsic height and the street stops short of the panel */
+  canvas{position:absolute; inset:0; display:block; width:100%; height:100%}
+  /* the backdrop never changes, so it gets its own layer: the dynamic
+     canvas then clears and redraws only the people and the bus */
+  #bg{z-index:0}
+  #field{z-index:1; background:transparent}
+  #hint{position:absolute; left:14px; bottom:10px; color:#4b5c70; font-size:10.5px; letter-spacing:.12em}
 
   aside{border-left:1px solid var(--line); display:flex; flex-direction:column; min-height:0;
     background:linear-gradient(180deg,rgba(12,18,26,.85),rgba(7,10,15,.4))}
@@ -75,16 +91,12 @@
   #rows .b{text-align:right; font-size:9.5px; letter-spacing:.1em; color:#324356}
   #rows .b.on{color:var(--blocked)}
 
-  #note{display:none; padding:5px 16px; font-size:10.5px; letter-spacing:.1em;
-    background:rgba(90,58,18,.22); color:#ffcf7a; border-bottom:1px solid #3a2a12}
-  #note.on{display:block}
-  #note code{color:#ffe6b3}
-  footer{display:flex; gap:16px; padding:6px 16px; border-top:1px solid var(--line);
+  footer{flex:0 0 30px; height:30px; overflow:hidden; display:flex; align-items:center; gap:16px; padding:0 16px; border-top:1px solid var(--line);
     font-size:10px; letter-spacing:.14em; color:#42556a}
   footer b{color:#7d93aa; font-weight:500}
 
   @media (max-width:820px){
-    main{grid-template-columns:1fr; grid-template-rows:1fr 190px}
+    main{grid-template-columns:1fr; grid-template-rows:1fr 170px}
     aside{border-left:0; border-top:1px solid var(--line)}
     .counters{width:100%; margin-left:0}
   }
@@ -105,13 +117,13 @@
       <div class="c blocked"><label>BLOCKED</label><b id="cBlk">0</b></div>
     </div>
   </header>
-
   <div id="note"></div>
 
   <main>
     <div id="stage">
-      <canvas id="field" aria-label="isometric radar field"></canvas>
-      <div id="hint">USDC MENTIONS · CONFIRMED · ISOMETRIC LANE VIEW</div>
+      <canvas id="bg" aria-hidden="true"></canvas>
+      <canvas id="field" aria-label="the street: transactions walking to a bus"></canvas>
+      <div id="hint">EVERY EVENT IS A PERSON · ARMOR CARRIES MORE · AIR NEVER BOARDS</div>
     </div>
     <aside>
       <h2>LATEST <span id="feedCount">0</span></h2>
@@ -122,8 +134,10 @@
   <footer>
     <span>EVENTS <b id="fEvents">0</b></span>
     <span>RATE <b id="fRate">0</b>/s</span>
-    <span>ON FIELD <b id="fUnits">0</b>/250</span>
+    <span>ON STREET <b id="fPeople">0</b>/250</span>
+    <span>BUSES <b id="fBuses">0</b></span>
     <span>FPS <b id="fFps">–</b></span>
+    <span>MS <b id="fCost">–</b></span>
     <span style="margin-left:auto" id="fSig">idle</span>
   </footer>
 </div>
@@ -141,10 +155,7 @@
 
   const FEED_MAX = 14;
 
-  function setStatus(state, text) {
-    status.dataset.state = state;
-    statusText.textContent = text;
-  }
+  function setStatus(state, text) { status.dataset.state = state; statusText.textContent = text; }
 
   function feed(ev) {
     const li = document.createElement("li");
@@ -156,277 +167,437 @@
       '<span class="d">' + (ev.depth | 0) + "</span>" +
       '<span class="b' + (ev.blocked ? " on" : "") + '">' + (ev.blocked ? "BLOCK" : "OK") + "</span>";
     rows.insertBefore(li, rows.firstChild);
-    feedRows++;
-    feedCount.textContent = feedRows;
+    feedCount.textContent = ++feedRows;
     while (rows.childElementCount > FEED_MAX) rows.removeChild(rows.lastChild);
   }
 
-  /* ---------- the isometric field ---------- */
+  /* ---------- the street ----------
+     The TxStreet idea, on Solana logs: one transaction is one person walking
+     along the sidewalk; the bus is the block that will carry them.  A person's
+     size is the compute units the transaction spent, so armor is a wide
+     labourer and infantry a slim courier.  Air (a failed transaction) never
+     boards: it walks past the stop with a red cross and leaves the street. */
   const canvas = el("field");
-  const ctx = canvas.getContext("2d", { alpha: true });
-  const GRID = 15;              // tiles per side
-  const TILE_W = 66, TILE_H = 33;
-  const MAX_UNITS = 250;
-  const units = [];
-  let gridLayer = null;          // pre-rendered static grid (offscreen canvas)
-  let W = 0, H = 0, DPR = 1, cx = 0, cy = 0, scale = 1;
-  let lowFX = false;             // busy field: drop glows, keep the frame rate
+  const ctx = canvas.getContext("2d", { alpha: true, desynchronized: true });
+  const bg = el("bg"), bgCtx = bg.getContext("2d", { alpha: false });
+  const MAX_PEOPLE = 250;          // the cap that keeps a burst at 60 FPS
+  const CAPACITY = 24;              // people per bus, i.e. per block
+  const people = [];
+  let bus = null, buses = 0;
+  let W = 0, H = 0, DPR = 1;
+  let ground = 0, roadTop = 0, roadBottom = 0, stopX = 0;
 
-  const iso = (gx, gy) => [cx + (gx - gy) * TILE_W * 0.5 * scale,
-                           cy + (gx + gy) * TILE_H * 0.5 * scale];
+  const rand = (a, b) => a + Math.random() * (b - a);
 
   function layout() {
     DPR = Math.min(window.devicePixelRatio || 1, 2);
     const r = canvas.getBoundingClientRect();
-    W = Math.max(320, Math.floor(r.width));
-    H = Math.max(220, Math.floor(r.height));
+    W = Math.max(340, Math.floor(r.width));
+    H = Math.max(240, Math.floor(r.height));
     canvas.width = Math.floor(W * DPR);
     canvas.height = Math.floor(H * DPR);
-    // fit the diamond: width spans GRID*TILE_W, height GRID*TILE_H
-    const fitW = W / (GRID * TILE_W + 32);
-    const fitH = H / (GRID * TILE_H + 40);
-    scale = Math.max(0.35, Math.min(1.35, Math.min(fitW, fitH)));
-    cx = W * 0.5;
-    // iso(0,0) is the top corner, so lift by half the diamond's height
-    cy = H * 0.5 - GRID * TILE_H * 0.5 * scale;
-    buildGrid();
+    bg.width = Math.floor(W * DPR);
+    bg.height = Math.floor(H * DPR);
+    ground = Math.round(H * 0.70);       // the sidewalk the people walk on
+    roadBottom = Math.round(H * 0.64);
+    roadTop = Math.round(H * 0.30);
+    stopX = Math.round(W * 0.66);
+    buildStatic();
+    if (!bus) bus = newBus("arriving");
   }
 
-  function buildGrid() {
-    gridLayer = document.createElement("canvas");
-    gridLayer.width = Math.floor(W * DPR);
-    gridLayer.height = Math.floor(H * DPR);
-    const g = gridLayer.getContext("2d");
-    g.scale(DPR, DPR);
-    g.clearRect(0, 0, W, H);
+  function buildStatic() {
+    const g = bgCtx;
+    g.setTransform(DPR, 0, 0, DPR, 0, 0);
+    g.fillStyle = "#070a0f";
+    g.fillRect(0, 0, W, H);
 
-    // soft floor glow under the diamond
-    const [tx, ty] = iso(0, 0), [rx, ry] = iso(GRID, 0),
-          [bx, by] = iso(GRID, GRID), [lx, ly] = iso(0, GRID);
+    // sky
+    const sky = g.createLinearGradient(0, 0, 0, roadBottom);
+    sky.addColorStop(0, "#0a1522");
+    sky.addColorStop(0.62, "#0e1c2b");
+    sky.addColorStop(1, "#122031");
+    g.fillStyle = sky;
+    g.fillRect(0, 0, W, roadBottom);
+
+    // a distant skyline, two layers, deterministic so it does not flicker
+    let seed = 7;
+    const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+    for (const [layer, colour, hMax] of [[0, "#0d1a27", 0.30], [1, "#0f2131", 0.44]]) {
+      let x = -40;
+      while (x < W + 40) {
+        const w = 26 + rnd() * 54;
+        const h = H * hMax * (0.35 + rnd() * 0.65);
+        g.fillStyle = colour;
+        g.fillRect(x, roadTop - h, w, h + 2);
+        // windows
+        g.fillStyle = layer ? "rgba(87,216,255,.12)" : "rgba(87,216,255,.07)";
+        for (let wy = roadTop - h + 6; wy < roadTop - 6; wy += 9) {
+          for (let wx = x + 4; wx < x + w - 4; wx += 8) g.fillRect(wx, wy, 2, 3);
+        }
+        x += w + 6 + rnd() * 10;
+      }
+    }
+
+    // the road: two lanes, dashes, kerb
+    g.fillStyle = "#0b1119";
+    g.fillRect(0, roadTop, W, roadBottom - roadTop);
+    g.fillStyle = "rgba(87,216,255,.10)";
+    g.fillRect(0, roadTop, W, 2);
+    g.strokeStyle = "rgba(200,220,240,.18)";
+    g.setLineDash([18, 22]);
+    g.lineWidth = 2;
     g.beginPath();
-    g.moveTo(tx, ty); g.lineTo(rx, ry); g.lineTo(bx, by); g.lineTo(lx, ly); g.closePath();
-    const glow = g.createRadialGradient(cx, cy, 10, cx, cy, Math.max(W, H) * 0.6);
-    glow.addColorStop(0, "rgba(30,74,96,.30)");
-    glow.addColorStop(0.55, "rgba(16,34,48,.16)");
-    glow.addColorStop(1, "rgba(7,10,15,0)");
-    g.fillStyle = glow;
-    g.fill();
+    g.moveTo(0, (roadTop + roadBottom) / 2);
+    g.lineTo(W, (roadTop + roadBottom) / 2);
+    g.stroke();
+    g.setLineDash([]);
 
-    // tiles
+    // sidewalk
+    const walk = g.createLinearGradient(0, roadBottom, 0, H);
+    walk.addColorStop(0, "#1a2432");
+    walk.addColorStop(1, "#0a0f16");
+    g.fillStyle = walk;
+    g.fillRect(0, roadBottom, W, H - roadBottom);
+    g.fillStyle = "rgba(200,220,240,.16)";
+    g.fillRect(0, roadBottom - 2, W, 2);
+    g.strokeStyle = "rgba(200,220,240,.06)";
     g.lineWidth = 1;
-    for (let i = 0; i <= GRID; i++) {
-      for (const axis of [0, 1]) {
-        const a = axis === 0 ? iso(i, 0) : iso(0, i);
-        const b = axis === 0 ? iso(i, GRID) : iso(GRID, i);
-        const edge = i === 0 || i === GRID;
-        g.strokeStyle = edge ? "rgba(87,216,255,.30)" : "rgba(45,74,96,.30)";
-        g.beginPath(); g.moveTo(a[0], a[1]); g.lineTo(b[0], b[1]); g.stroke();
-      }
+    for (let x = 0; x < W; x += 46) {
+      g.beginPath(); g.moveTo(x, roadBottom); g.lineTo(x - 10, H); g.stroke();
     }
-    // diamond rim
-    g.strokeStyle = "rgba(87,216,255,.55)";
-    g.lineWidth = 1.4;
-    g.beginPath(); g.moveTo(tx, ty); g.lineTo(rx, ry); g.lineTo(bx, by); g.lineTo(lx, ly); g.closePath(); g.stroke();
 
-    // range rings, in grid space so they look isometric
-    for (const ring of [0.28, 0.5, 0.72]) {
-      g.beginPath();
-      const steps = 72, rad = ring * GRID * 0.5, mid = GRID * 0.5;
-      for (let s = 0; s <= steps; s++) {
-        const t = (s / steps) * Math.PI * 2;
-        const p = iso(mid + Math.cos(t) * rad, mid + Math.sin(t) * rad);
-        s ? g.lineTo(p[0], p[1]) : g.moveTo(p[0], p[1]);
-      }
-      g.closePath();
-      g.strokeStyle = "rgba(87,216,255,.13)";
-      g.stroke();
+    // the bus stop: a shelter and a sign, right where the bus pulls in
+    const sx = stopX;
+    g.fillStyle = "rgba(87,216,255,.10)";
+    g.fillRect(sx - 58, ground - 62, 116, 40);
+    g.strokeStyle = "rgba(87,216,255,.42)";
+    g.lineWidth = 2;
+    g.strokeRect(sx - 58, ground - 62, 116, 40);
+    g.fillStyle = "#16283a";
+    g.fillRect(sx - 62, ground - 66, 124, 6);              // roof
+    g.fillStyle = "rgba(87,216,255,.5)";
+    g.fillRect(sx - 2, ground - 66, 4, 40);                 // post
+    g.fillStyle = "rgba(87,216,255,.85)";
+    g.fillRect(sx - 26, ground - 58, 52, 11);               // sign
+    g.fillStyle = "#04121c";
+    g.font = "600 8px ui-monospace,monospace";
+    g.textAlign = "center";
+    g.fillText("BLOCK", sx, ground - 50);
+
+    // a lamp either side, for depth
+    for (const lx of [Math.round(W * 0.18), Math.round(W * 0.88)]) {
+      g.fillStyle = "#132030";
+      g.fillRect(lx, roadBottom - 96, 3, 96);
+      g.fillStyle = "rgba(255,226,160,.55)";
+      g.beginPath(); g.arc(lx + 1.5, roadBottom - 98, 3.5, 0, Math.PI * 2); g.fill();
     }
   }
 
-  /* ---------- entities ---------- */
-  const SPEED = { infantry: 5.6, armor: 2.3, air: 7.4 };
-  const LANES = 9;
+  /* ---------- people ---------- */
+  function personRadius(depth) {
+    // log scale: a 5k-CU transfer is a courier, a 300k-CU route is a labourer
+    return 3.2 + Math.min(6.4, Math.log10(1 + (depth || 0)) / 1.35);
+  }
 
   function spawn(ev) {
     const unit = ev.unit === "armor" || ev.unit === "air" ? ev.unit : "infantry";
-    const dir = Math.random() < 0.5 ? 1 : -1;
-    const lane = (Math.random() * LANES) | 0;
-    const gy = ((lane + 0.5) / LANES) * GRID + (Math.random() - 0.5) * 0.5;
-    // units share their lane but not their moment: a burst at 200/s would
-    // otherwise only ever be visible at the edge it entered from
-    const progress = Math.random() * (GRID - 1.2);
-    units.push({
-      unit: unit,
-      gx: dir > 0 ? progress : GRID - progress,
-      gy: gy,
-      dir: dir,
-      speed: SPEED[unit] * (0.85 + Math.random() * 0.35),
-      born: performance.now(),
-      life: 0,
-      depth: Number(ev.depth) || 0,
+    const depth = Number(ev.depth) || 0;
+    const speed = unit === "armor" ? rand(52, 74)
+                : unit === "air" ? rand(86, 128)
+                : rand(104, 158);
+    people.push({
+      unit, depth, speed,
       blocked: !!ev.blocked,
-      sig: ev.sig || "",
-      lift: 0,
-      spin: Math.random() * Math.PI * 2
+      r: personRadius(depth),
+      // spread the crowd: everyone entering at the left edge reads as a carpet
+      x: rand(-70, W * 0.72),
+      y: ground - rand(0, 26),
+      lane: Math.random(),
+      phase: rand(0, Math.PI * 2),
+      state: "walking",      // walking -> boarding -> gone
+      fade: 1,
+      lift: 0
     });
-    // never let a burst cost more than MAX_UNITS — oldest leave first
-    while (units.length > MAX_UNITS) units.shift();
+    while (people.length > MAX_PEOPLE) people.shift();
   }
 
-  function badge(n) {
-    if (n >= 1e6) return (n / 1e6).toFixed(1) + "M";
-    if (n >= 1e3) return Math.round(n / 1e3) + "k";
-    return String(n | 0);
+  /* Sprite cache: a person is a handful of pixels, so eight primitives per
+     person per frame is all cost.  Bake each (unit, size, leg phase) into a
+     64x64 canvas once and blit it; a burst costs 250 drawImage calls. */
+  const sprites = new Map();
+  let shadowSprite = null;
+
+  function personSprite(p, frame) {
+    const bucket = Math.round(p.r * 1.4);
+    const key = p.unit + "|" + bucket + "|" + frame;
+    const cached = sprites.get(key);
+    if (cached) return cached;
+
+    const S = 64, r = bucket / 1.4;
+    const c = document.createElement("canvas");
+    c.width = S; c.height = S;
+    const g = c.getContext("2d");
+    const colour = p.unit === "armor" ? "#ffc247" : p.unit === "air" ? "#ff3d7f" : "#38f2b0";
+    const x = S / 2, y = S - 10;
+
+    const swing = (frame === 0 ? 1 : -1) * r * 0.9;
+    g.strokeStyle = colour;
+    g.lineWidth = Math.max(1, r * 0.28);
+    g.lineCap = "round";
+    g.beginPath();
+    g.moveTo(x, y - r); g.lineTo(x + swing, y);
+    g.moveTo(x, y - r); g.lineTo(x - swing, y);
+    g.stroke();
+
+    g.fillStyle = colour;
+    g.beginPath();
+    if (g.roundRect) g.roundRect(x - r * 0.66, y - r * 2.55, r * 1.32, r * 1.62, r * 0.45);
+    else g.rect(x - r * 0.66, y - r * 2.55, r * 1.32, r * 1.62);
+    g.fill();
+    g.beginPath();
+    g.arc(x, y - r * 2.95, r * 0.54, 0, Math.PI * 2);
+    g.fill();
+
+    if (p.unit === "armor") {
+      g.fillStyle = "#8a5a12";
+      g.fillRect(x - r * 1.62, y - r * 2.3, r * 0.9, r * 0.9);
+      g.strokeStyle = "#ffd98a";
+      g.lineWidth = Math.max(1, r * 0.14);
+      g.strokeRect(x - r * 1.62, y - r * 2.3, r * 0.9, r * 0.9);
+    }
+
+    if ((p.unit === "air" || p.blocked) && people.length < 110) {
+      g.strokeStyle = "#ff5a5a";
+      g.lineWidth = Math.max(1.2, r * 0.26);
+      const k = r * 0.75;
+      g.beginPath();
+      g.moveTo(x - k, y - r * 3.7 - k); g.lineTo(x + k, y - r * 3.7 + k);
+      g.moveTo(x + k, y - r * 3.7 - k); g.lineTo(x - k, y - r * 3.7 + k);
+      g.stroke();
+    }
+
+    if (sprites.size > 200) sprites.clear();
+    sprites.set(key, c);
+    return c;
   }
 
-  function drawInfantry(x, y, a, u) {
+  function drawPerson(p, now) {
+    const a = p.fade;
+    if (a <= 0.02) return;
+    const bob = Math.sin(now / 140 + p.phase) * (p.unit === "armor" ? 1.0 : 1.7);
+    const frame = Math.sin(now / 110 + p.phase) > 0 ? 0 : 1;
+
+    if (!shadowSprite) {
+      shadowSprite = document.createElement("canvas");
+      shadowSprite.width = 48; shadowSprite.height = 16;
+      const g = shadowSprite.getContext("2d");
+      const grad = g.createRadialGradient(24, 8, 1, 24, 8, 22);
+      grad.addColorStop(0, "rgba(0,0,0,.55)");
+      grad.addColorStop(1, "rgba(0,0,0,0)");
+      g.fillStyle = grad; g.fillRect(0, 0, 48, 16);
+    }
+    const px = Math.round(p.x), py = Math.round(p.y + bob - p.lift);
+    ctx.globalAlpha = a * 0.55;
+    ctx.drawImage(shadowSprite, Math.round(px - 2.6 * p.r), py - 1, 5.2 * p.r, 1.7 * p.r);
+
     ctx.globalAlpha = a;
-    ctx.fillStyle = "#38f2b0";
-    ctx.shadowColor = "rgba(56,242,176,.9)";
-    ctx.shadowBlur = lowFX ? 0 : 12 * scale;
+    ctx.drawImage(personSprite(p, frame), px - 32, py - 44);
+
+    if ((p.unit === "air" || p.blocked) && people.length < 110) {
+      ctx.globalAlpha = a * (0.12 + 0.12 * Math.sin(now / 170 + p.phase));
+      ctx.fillStyle = "#ff5a5a";
+      ctx.beginPath();
+      ctx.arc(px, py - 22, p.r * 2.3, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  /* ---------- the bus ---------- */
+  function newBus(state) {
+    // the bus pulls up with its front door at the stop, not past it
+    return { state, x: state === "arriving" ? W + 170 : stopX - 150, t: 0, riders: [] };
+  }
+
+  function drawBus(now) {
+    if (!bus) return;
+    const x = bus.x, y = roadBottom - 4;   // baseline: wheels on the road
+    const bodyW = 176, bodyH = 62;
+
+    // shadow
+    ctx.fillStyle = "rgba(0,0,0,.45)";
     ctx.beginPath();
-    const s = 6.5 * scale;
-    // a small pointed craft, heading along its direction
-    ctx.moveTo(x + s * u.dir, y);
-    ctx.lineTo(x - s * 0.6 * u.dir, y - s * 0.62);
-    ctx.lineTo(x - s * 0.25 * u.dir, y);
-    ctx.lineTo(x - s * 0.6 * u.dir, y + s * 0.62);
-    ctx.closePath();
+    ctx.ellipse(x + bodyW / 2, y + 3, bodyW * 0.52, 7, 0, 0, Math.PI * 2);
     ctx.fill();
-    // trail
-    ctx.globalAlpha = a * 0.35;
-    ctx.fillStyle = "#9bffdc";
-    ctx.fillRect(x - s * 2.4 * u.dir, y - 0.8 * scale, s * 1.6 * u.dir, 1.6 * scale);
-    ctx.shadowBlur = 0;
-  }
 
-  function drawArmor(x, y, a, u, showBadge) {
-    ctx.globalAlpha = a;
-    const r = 10 * scale;
-    ctx.shadowColor = "rgba(255,194,71,.85)";
-    ctx.shadowBlur = lowFX ? 0 : 16 * scale;
-    ctx.fillStyle = "#2a1f0a";
-    ctx.strokeStyle = "#ffc247";
-    ctx.lineWidth = 1.6 * scale;
+    // body
+    const paint = ctx.createLinearGradient(0, y - bodyH, 0, y);
+    paint.addColorStop(0, "#ffca5c");
+    paint.addColorStop(0.55, "#f5a92b");
+    paint.addColorStop(1, "#b9721a");
+    ctx.fillStyle = paint;
     ctx.beginPath();
-    for (let i = 0; i < 6; i++) {
-      const t = (Math.PI / 3) * i + Math.PI / 6;
-      const px = x + Math.cos(t) * r, py = y + Math.sin(t) * r * 0.66;
-      i ? ctx.lineTo(px, py) : ctx.moveTo(px, py);
-    }
-    ctx.closePath();
-    ctx.fill(); ctx.stroke();
-    // depth badge -- only when the field is calm enough for it to be read
-    if (showBadge) {
-      ctx.shadowBlur = 0;
-      ctx.globalAlpha = Math.min(1, a + 0.25);
-      ctx.fillStyle = "#ffd98a";
-      ctx.font = 600 + " " + Math.max(8, Math.round(9 * scale)) + "px ui-monospace,monospace";
-      ctx.textAlign = "center";
-      ctx.fillText(badge(u.depth), x, y + 2.8 * scale);
-    }
-  }
-
-  function drawAir(x, y, a, u) {
-    const t = u.life;
-    ctx.globalAlpha = a;
-    ctx.shadowColor = "rgba(255,61,127,.95)";
-    ctx.shadowBlur = lowFX ? 0 : 18 * scale;
-    ctx.fillStyle = "#ff3d7f";
-    ctx.beginPath();
-    ctx.arc(x, y - u.lift, 5.2 * scale, 0, Math.PI * 2);
+    ctx.roundRect(x, y - bodyH, bodyW, bodyH, 9);
     ctx.fill();
-    // alert rings
-    for (let k = 0; k < 2; k++) {
-      const phase = ((t * 1.6 + k * 0.5) % 1);
-      const rr = (7 + phase * 20) * scale;
-      ctx.globalAlpha = a * (1 - phase) * 0.8;
-      ctx.strokeStyle = k ? "#ff9ec4" : "#ff3d7f";
-      ctx.lineWidth = 1.4 * scale;
-      ctx.beginPath(); ctx.ellipse(x, y - u.lift, rr, rr * 0.55, 0, 0, Math.PI * 2); ctx.stroke();
+    ctx.strokeStyle = "rgba(255,240,200,.55)";
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    // stripe
+    ctx.fillStyle = "rgba(20,16,8,.35)";
+    ctx.fillRect(x + 6, y - bodyH * 0.42, bodyW - 12, 3);
+
+    // windows with riders in them
+    const cols = 6, rowsN = 3;
+    const wx0 = x + 14, wy0 = y - bodyH + 12, ww = 18, wh = 11, gx = 6, gy = 6;
+    for (let c = 0; c < cols; c++) {
+      for (let r = 0; r < rowsN; r++) {
+        const wx = wx0 + c * (ww + gx), wy = wy0 + r * (wh + gy);
+        ctx.fillStyle = "#0d1a24";
+        ctx.fillRect(wx, wy, ww, wh);
+        const idx = r * cols + c;
+        if (idx < bus.riders.length) {
+          const rider = bus.riders[idx];
+          ctx.fillStyle = rider;
+          ctx.beginPath();
+          ctx.arc(wx + ww / 2, wy + wh * 0.62, 2.6, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
     }
-    // vertical tail
-    ctx.globalAlpha = a * 0.3;
-    ctx.strokeStyle = "#ff7fae";
-    ctx.beginPath(); ctx.moveTo(x, y - u.lift); ctx.lineTo(x - 2 * scale, y + 12 * scale); ctx.stroke();
-    ctx.shadowBlur = 0;
+
+    // door, at the front
+    ctx.fillStyle = "#101820";
+    ctx.fillRect(x + bodyW - 26, y - bodyH + 10, 16, bodyH - 22);
+    ctx.strokeStyle = "rgba(255,240,200,.35)";
+    ctx.lineWidth = 1;
+    ctx.strokeRect(x + bodyW - 26, y - bodyH + 10, 16, bodyH - 22);
+
+    // wheels
+    for (const wx of [x + 36, x + bodyW - 44]) {
+      ctx.fillStyle = "#0b0f14";
+      ctx.beginPath(); ctx.arc(wx, y, 11, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = "#33404e";
+      ctx.beginPath(); ctx.arc(wx, y, 4.5, 0, Math.PI * 2); ctx.fill();
+    }
+
+    // headlight glow
+    const glow = ctx.createRadialGradient(x + bodyW + 4, y - 14, 2, x + bodyW + 4, y - 14, 46);
+    glow.addColorStop(0, "rgba(255,238,190,.35)");
+    glow.addColorStop(1, "rgba(255,238,190,0)");
+    ctx.fillStyle = glow;
+    ctx.fillRect(x + bodyW - 10, y - 44, 60, 40);
+
+    // the counter on the roof
+    ctx.fillStyle = "rgba(10,16,22,.9)";
+    ctx.fillRect(x + bodyW / 2 - 22, y - bodyH - 18, 44, 14);
+    ctx.strokeStyle = "rgba(255,202,92,.6)";
+    ctx.lineWidth = 1;
+    ctx.strokeRect(x + bodyW / 2 - 22, y - bodyH - 18, 44, 14);
+    ctx.fillStyle = "#ffd98a";
+    ctx.font = "600 9px ui-monospace,monospace";
+    ctx.textAlign = "center";
+    ctx.fillText(bus.riders.length + "/" + CAPACITY, x + bodyW / 2, y - bodyH - 7);
   }
 
-  function step(dt) {
-    const now = performance.now();
-    for (let i = units.length - 1; i >= 0; i--) {
-      const u = units[i];
-      u.life = (now - u.born) / 1000;
-      u.gx += u.dir * u.speed * dt;
-      if (u.unit === "air") u.lift = Math.min(26 * scale, u.lift + 14 * dt * scale);
-      if (u.gx < -4 || u.gx > GRID + 4 || u.life > 26) units.splice(i, 1);
+  function board(p, now) {
+    p.state = "boarding";
+    p.boardedAt = now;
+    bus.riders.push(p.unit === "armor" ? "#ffc247" : "#38f2b0");
+  }
+
+  function step(dt, now) {
+    if (!bus) bus = newBus("arriving");
+    bus.t += dt;
+
+    if (bus.state === "arriving") {
+      bus.x += (stopX - 150 - bus.x) * Math.min(1, dt * 3.2);
+      if (Math.abs(bus.x - (stopX - 150)) < 1.5) { bus.x = stopX - 150; bus.state = "loading"; bus.t = 0; }
+    } else if (bus.state === "loading") {
+      if (bus.riders.length >= CAPACITY || bus.t > 14) { bus.state = "leaving"; bus.t = 0; }
+    } else if (bus.state === "leaving") {
+      bus.x += 260 * dt + 60 * dt * bus.t;
+      if (bus.x > W + 220) { buses++; bus = newBus("arriving"); }
+    }
+
+    const doorX = bus.x + 176 - 18;   // the front door, where people get on
+
+    for (let i = people.length - 1; i >= 0; i--) {
+      const p = people[i];
+      if (p.state === "walking") {
+        // slow down at the stop: that is the queue, and it is the point
+        const nearStop = !p.blocked && p.x > doorX - 120 && p.x < doorX;
+        p.x += p.speed * dt * (nearStop ? 0.22 : 1);
+        // drift back to the sidewalk
+        p.y += (ground - 14 - p.y) * Math.min(1, dt * 1.4);
+        if (p.unit === "air") p.lift = Math.max(0, p.lift + Math.sin(now / 300 + p.phase) * dt * 14);
+
+        const atStop = p.x > doorX - 16 && p.x < doorX + 18;
+        if (!p.blocked && bus.state === "loading" && atStop && bus.riders.length < CAPACITY) {
+          board(p, now);
+        } else if (p.x > W + 90) {
+          people.splice(i, 1);            // walked off the right edge
+        }
+      } else if (p.state === "boarding") {
+        // step up into the door, shrink, vanish
+        const t = Math.min(1, (now - p.boardedAt) / 260);
+        p.x += (doorX - p.x) * Math.min(1, dt * 9);
+        p.y += (roadBottom - 30 - p.y) * Math.min(1, dt * 9);
+        p.fade = 1 - t;
+        if (t >= 1) people.splice(i, 1);
+      }
     }
   }
 
   function render(now) {
     ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
     ctx.clearRect(0, 0, W, H);
-    if (gridLayer) ctx.drawImage(gridLayer, 0, 0, W, H);
 
-    // sweep
-    const sweep = (now / 5200) % (Math.PI * 2);
-    ctx.save();
-    ctx.translate(cx, cy);
-    ctx.rotate(sweep);
-    const grad = ctx.createLinearGradient(0, 0, GRID * TILE_W * 0.5 * scale, 0);
-    grad.addColorStop(0, "rgba(87,216,255,.22)");
-    grad.addColorStop(1, "rgba(87,216,255,0)");
-    ctx.strokeStyle = grad;
-    ctx.lineWidth = 2;
-    ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(GRID * TILE_W * 0.5 * scale, 0); ctx.stroke();
-    ctx.restore();
+    drawBus(now);
 
-    // back to front so nearer units overlap farther ones
-    units.sort((p, q) => (p.gx + p.gy) - (q.gx + q.gy));
-    let armors = 0;
-    for (const u of units) if (u.unit === "armor") armors++;
-    const showBadges = armors <= 35 && scale > 0.5;
-    // past ~140 entities the glow is what costs the frame; shapes stay
-    lowFX = units.length > 140;
-    for (const u of units) {
-      const [x, y] = iso(u.gx, u.gy);
-      if (x < -60 || x > W + 60 || y < -80 || y > H + 80) continue;
-      const age = u.life;
-      const fadeIn = Math.min(1, age / 0.18);
-      const fadeOut = Math.min(1, (GRID + 4 - Math.abs(u.gx - GRID / 2)) / 2);
-      const a = Math.max(0, Math.min(fadeIn, fadeOut));
-      if (a <= 0.02) continue;
-      if (u.unit === "armor") drawArmor(x, y, a, u, showBadges);
-      else if (u.unit === "air") drawAir(x, y, a, u);
-      else drawInfantry(x, y, a, u);
+    // people sorted by y so the nearer ones overlap the far ones
+    people.sort((a, b) => a.y - b.y);
+    for (const p of people) drawPerson(p, now);
+
+    // the bus's loading bar, on the pavement below it (readable at a glance)
+    if (bus) {
+      const frac = Math.min(1, bus.riders.length / CAPACITY);
+      const bw = 176, bx = bus.x, by = roadBottom + 8;
+      ctx.fillStyle = "rgba(255,255,255,.10)";
+      ctx.fillRect(bx, by, bw, 3);
+      ctx.fillStyle = frac >= 1 ? "#38f2b0" : "#ffc247";
+      ctx.fillRect(bx, by, bw * frac, 3);
     }
-    ctx.globalAlpha = 1;
-    ctx.shadowBlur = 0;
   }
 
   /* ---------- the loop ---------- */
-  let last = performance.now(), fpsAcc = 0, fpsN = 0, fpsAt = 0, frame = 0;
-  const fFps = el("fFps"), fUnits = el("fUnits"), fEvents = el("fEvents"), fRate = el("fRate"), fSig = el("fSig");
+  let last = performance.now(), fpsAcc = 0, fpsN = 0, fpsAt = 0, cost = 0, costN = 0;
+  const fFps = el("fFps"), fCost = el("fCost"), fPeople = el("fPeople"), fEvents = el("fEvents"),
+        fRate = el("fRate"), fBuses = el("fBuses"), fSig = el("fSig");
   let rateMark = performance.now(), rateCount = 0, rate = 0;
 
   function loop(now) {
     const dt = Math.min(0.05, (now - last) / 1000);
     last = now;
-    step(dt);
+    // self-heal the layout: an emulated or embedded viewport can change size
+    // without a resize event, and a stale H letterboxes the whole street
+    const cw = canvas.clientWidth, ch = canvas.clientHeight;
+    if (cw && ch && (cw !== W || ch !== H)) layout();
+    const work = performance.now();
+    step(dt, now);
     render(now);
+    cost += performance.now() - work; costN++;
 
     fpsAcc += dt; fpsN++;
-    if (now - fpsAt > 500) {
-      fFps.textContent = fpsN ? Math.round(fpsN / fpsAcc) : "–";
-      fpsAt = now; fpsAcc = 0; fpsN = 0;
-    }
+    if (now - fpsAt > 500) { fFps.textContent = fpsN ? Math.round(fpsN / fpsAcc) : "–"; fCost.textContent = costN ? (cost / costN).toFixed(2) : "–"; cost = 0; costN = 0; fpsAt = now; fpsAcc = 0; fpsN = 0; }
     if (now - rateMark > 1000) {
       rate = Math.round((rateCount * 1000) / (now - rateMark));
-      rateCount = 0; rateMark = now;
-      fRate.textContent = rate;
+      rateCount = 0; rateMark = now; fRate.textContent = rate;
     }
-    fUnits.textContent = units.length;
-    frame = requestAnimationFrame(loop);
+    fPeople.textContent = people.length;
+    fBuses.textContent = buses;
+    requestAnimationFrame(loop);
   }
 
   /* ---------- the stream ---------- */
@@ -437,8 +608,7 @@
 
     counters[ev.unit]++;
     if (ev.blocked) counters.blocked++;
-    total++;
-    rateCount++;
+    total++; rateCount++;
 
     shown[ev.unit].textContent = counters[ev.unit];
     shown.blocked.textContent = counters.blocked;
@@ -457,7 +627,7 @@
   const ENDPOINT = new URLSearchParams(location.search).get("endpoint") ||
                    (FROM_DISK ? "http://127.0.0.1:8080/events" : "/events");
   if (FROM_DISK) {
-    const note = document.getElementById("note");
+    const note = el("note");
     note.className = "on";
     note.innerHTML = "opened from disk · streaming from <code>" + ENDPOINT +
       "</code> · the page the radar serves is <code>http://127.0.0.1:8080/</code>";
@@ -469,14 +639,13 @@
     if (es) { try { es.close(); } catch (_) {} }
     setStatus("idle", "CONNECTING");
     es = new EventSource(ENDPOINT);
-
     es.onopen = function () { everOpened = true; setStatus("connected", "CONNECTED"); };
     es.onmessage = function (m) { onEvent(m.data); };
     es.onerror = function () {
       // EventSource retries on its own; say so instead of guessing
       setStatus("reconnecting", "RECONNECTING");
       if (!everOpened) {
-        const note = document.getElementById("note");
+        const note = el("note");
         note.className = "on";
         note.innerHTML = "no stream at <code>" + ENDPOINT + "</code> — is the radar running? " +
           "<code>sbcl --load chain-radar.lisp --eval '(radar:start-all 8080)'</code>";
@@ -490,9 +659,9 @@
   connect();
   requestAnimationFrame(loop);
 
-  // expose a little of it for the curious (and for tests)
   window.CHAIN_RADAR_HUD = {
-    counters: counters, units: units, max: MAX_UNITS, rate: function () { return rate; },
+    counters: counters, people: people, max: MAX_PEOPLE, buses: () => buses,
+    bus: () => bus, where: () => ({ W, H, ground, stopX, door: bus ? bus.x + 158 : null }),
     spawn: spawn   // a hook for stress tests; the stream is the normal caller
   };
 })();

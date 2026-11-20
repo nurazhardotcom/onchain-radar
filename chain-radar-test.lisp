@@ -227,12 +227,19 @@ Last-Event-ID: 41
          (let ((html (hud-html)))
            (and html
                 (search "<canvas" html)
-                (search "new EventSource(\"/events\")" html)
+                (search "new EventSource(" html)
                 (search "requestAnimationFrame" html)
-                (search "MAX_UNITS = 250" html))))
+                (search "MAX_PEOPLE = 250" html))))
   (check "the HUD page loads nothing from the network"
+         ;; the only URL it may mention is the local radar it streams from
          (let ((html (hud-html)))
-           (null (search "http://" html))))
+           (and html
+                (null (search "https://" html))
+                (null (search "//cdn" html))
+                (null (search "<script src" html))
+                (null (search "<link " html))
+                (null (search "@import" html))
+                (null (search "fonts.googleapis" html)))))
   (check "a missing HUD page is NIL, not an error"
          (let ((*hud-path* "/nonexistent/hud.html"))
            (null (hud-html))))
