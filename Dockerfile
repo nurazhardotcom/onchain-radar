@@ -6,7 +6,7 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-COPY chain-radar.lisp chain-radar-test.lisp ./
+COPY chain-radar.lisp chain-radar-test.lisp hud.html ./
 
 # a non-root user that can read the code and write nothing
 RUN useradd --system --no-create-home --shell /usr/sbin/nologin radar

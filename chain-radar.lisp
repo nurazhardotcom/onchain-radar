@@ -17,7 +17,8 @@
 ;;;;   curl -s   localhost:8080/metrics   ; the same numbers for Prometheus
 ;;;;   curl -s  'localhost:8080/recent?n=50&unit=armor'
 ;;;;   curl -si  localhost:8080/healthz   ; 200 healthy, 503 silent
-;;;;   open      http://127.0.0.1:8080/   ; same stream, live in a browser
+;;;;   open      http://127.0.0.1:8080/   ; the isometric HUD (hud.html)
+;;;;                                        same stream, drawn as lanes
 ;;;;
 ;;;;   Wire format, one event per line (the id is the SSE Last-Event-ID):
 ;;;;     id: 8123
@@ -59,7 +60,8 @@
            #:classify #:event-json #:env-config #:mentions-list
            #:*endpoint* #:*mention* #:*mentions* #:*commitment*
            #:*armor-depth* #:*armor-cu* #:*port* #:*ring-size* #:*queue-limit*
-           #:*read-timeout* #:*ping-interval* #:*max-backoff* #:*verbose*))
+           #:*read-timeout* #:*ping-interval* #:*max-backoff* #:*verbose*
+           #:*hud-path* #:*ring-size* #:*queue-limit*))
 
 (in-package #:chain-radar)
 
@@ -71,7 +73,8 @@
                     health-json ring-since ring-recent ring-frame recent-json
                     http-headers header query-int json-string-of
                     subscriber-writer subq-push subq-pop
-                    metrics-text ring-used query-param healthy-p subscriber-count))
+                    metrics-text ring-used query-param healthy-p subscriber-count
+                    send-response serve-hud hud-file hud-html slurp-text))
 
 ;;; ===================================================================
 ;;; 0. knobs
@@ -105,6 +108,19 @@ compute-unit line (see CLASSIFY).")
 
 (defvar *ring-size* 2048
   "Events kept for Last-Event-ID replay and GET /recent.")
+
+(defvar *source-dir*
+  (let ((here (or *compile-file-truename* *load-truename*)))
+    (and here (make-pathname :name nil :type nil :defaults here)))
+  "Where this file was loaded from, so HUD-FILE can find hud.html beside it.")
+
+(defvar *hud-path* nil
+  "hud.html by absolute path; otherwise $RADAR_HUD, then *SOURCE-DIR*, then
+$PWD.  Set it before START-ALL if the page lives elsewhere.")
+
+(defvar *hud-cache* nil
+  "(mtime . text) of the HUD page, so a burst of GET / does not re-read the
+disk and an edit is still picked up on the next request.")
 
 (defvar *replay-initial* 200
   "Events replayed to a client that sends no Last-Event-ID: a fresh browser
@@ -1172,36 +1188,49 @@ empty it sleeps 20ms, so a slow client costs latency and never the publisher."
     (dolist (h headers) (write-crlf s h))
     (write-crlf s "")))
 
-(defparameter +index-html+
-  "<!doctype html><meta charset=utf-8><title>chain-radar</title>
-<style>
- body{font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;background:#0b0e13;color:#c7d0dd;margin:0;padding:18px}
- h1{font-size:14px;font-weight:600;color:#8fa3bf;margin:0 0 10px}
- li{list-style:none;padding:2px 0;border-bottom:1px solid #161c25;display:flex;gap:12px}
- .unit{width:9ch;font-weight:600}
- .air .unit{color:#7ec8ff}.armor .unit{color:#ffc86b}.infantry .unit{color:#8ee98a}
- .meta{color:#5c6b80}.sig{color:#8fa3bf;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
- #hdr{color:#5c6b80;margin-bottom:10px}
- #nav{margin-bottom:8px} #nav a{color:#7ec8ff;text-decoration:none;margin-right:14px}
-</style>
-<h1>chain-radar</h1><div id=nav><a href=/status>/status</a><a href='/recent?n=100'>/recent</a><a href='/recent?n=100&unit=armor'>armor only</a><a href=/metrics>/metrics</a><a href=/healthz>/healthz</a></div><div id=hdr>connecting...</div><ul id=log></ul>
-<script>
-const log = document.getElementById('log'), hdr = document.getElementById('hdr'), es = new EventSource('/events');
-let n = 0;
-es.onmessage = e => {
-  let d; try { d = JSON.parse(e.data) } catch (_) { return }
-  n++;
-  hdr.textContent = n + ' events @ ' + new Date().toLocaleTimeString() + ' - ' + d.unit + (d.blocked ? ' BLOCKED' : '');
-  const li = document.createElement('li');
-  li.className = d.unit;
-  li.innerHTML = '<span class=unit>' + d.unit + '</span><span class=meta>depth ' + d.depth +
-                 '</span><span class=meta>' + (d.blocked ? 'blocked' : 'ok') +
-                 '</span><span class=sig>' + d.sig + '</span>';
-  log.prepend(li);
-  while (log.childNodes.length > 250) log.lastChild.remove();
-};
-es.onerror = () => { hdr.textContent = 'reconnecting...' };
-</script>")
+;;; ---- the browser HUD (hud.html beside this file) ------------------
+(defun hud-file ()
+  "The HUD page: *HUD-PATH*, $RADAR_HUD, the file beside this source, $PWD."
+  (or *hud-path*
+      (let ((env (getenv-str "RADAR_HUD")))
+        (and env (plusp (length env)) env))
+      (and *source-dir* (probe-file (merge-pathnames "hud.html" *source-dir*)))
+      (probe-file "hud.html")))
+
+(defun slurp-text (path)
+  "The whole file as a string, or NIL if it cannot be read.  Text stays text:
+UTF-8 in, UTF-8 out, no byte-length guesswork."
+  (handler-case
+      (with-open-file (in path :direction :input :element-type 'character
+                               :external-format :utf-8)
+        (with-output-to-string (out)
+          (loop for line = (read-line in nil nil)
+                while line
+                do (write-string line out)
+                   (write-char #\Newline out))))
+    (error () nil)))
+
+(defun hud-html ()
+  "The HUD page's text, re-read only when its mtime moves.  NIL if absent."
+  (let ((file (hud-file)))
+    (when file
+      (let ((stamp (ignore-errors (file-write-date file))))
+        (when stamp
+          (if (and *hud-cache* (eql (car *hud-cache*) stamp))
+              (values (cdr *hud-cache*) stamp)
+              (let ((text (slurp-text file)))
+                (when text
+                  (setf *hud-cache* (cons stamp text))
+                  (values text stamp)))))))))
+
+(defun serve-hud (stream)
+  "GET / and /hud.html: the browser HUD, or an honest 404 when it is absent."
+  (multiple-value-bind (html stamp) (hud-html)
+    (declare (ignore stamp))
+    (if html
+        (send-response stream "200 OK" "text/html; charset=utf-8" html)
+        (send-response stream "404 Not Found" "text/plain"
+                       "hud.html not found beside chain-radar.lisp"))))
 
 (defun json-string-of (x)
   (with-output-to-string (s) (json-escape-string x s)))
@@ -1395,8 +1424,9 @@ per unit.  Scrape it with Caddy, Grafana Agent, or curl in a CronJob."
                                      "application/json" (health-json)))
                      ((and (string= method "GET") (string= path "/status"))
                       (send-response stream "200 OK" "application/json" (status-json)))
-                     ((and (string= method "GET") (member path '("/" "/index.html") :test #'string=))
-                      (send-response stream "200 OK" "text/html; charset=utf-8" +index-html+))
+                     ((and (string= method "GET")
+                           (member path '("/" "/index.html" "/hud.html") :test #'string=))
+                      (serve-hud stream))
                      (t (send-response stream "404 Not Found" "text/plain" "not found")))))
                (unless complete (log* "incomplete request head")))
            (error (e) (log* "request error: ~a" e)))

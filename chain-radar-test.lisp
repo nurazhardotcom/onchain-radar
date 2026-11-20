@@ -220,6 +220,26 @@ Last-Event-ID: 41
                (query-param "/recent?unit=armor&n=7" "unit") "armor")
   (check-equal "query-param answers NIL when absent"
                (query-param "/recent?n=7" "unit") nil)
+  ;; the HUD page: served from disk, cached by mtime, absent means 404
+  (check "hud.html is found beside chain-radar.lisp"
+         (let ((f (hud-file))) (and f (probe-file f))))
+  (check "the HUD page is HTML with a stream and a canvas"
+         (let ((html (hud-html)))
+           (and html
+                (search "<canvas" html)
+                (search "new EventSource(\"/events\")" html)
+                (search "requestAnimationFrame" html)
+                (search "MAX_UNITS = 250" html))))
+  (check "the HUD page loads nothing from the network"
+         (let ((html (hud-html)))
+           (null (search "http://" html))))
+  (check "a missing HUD page is NIL, not an error"
+         (let ((*hud-path* "/nonexistent/hud.html"))
+           (null (hud-html))))
+  (check "the HUD cache is keyed by mtime"
+         (let ((*hud-path* (hud-file)))
+           (hud-html)
+           (and *hud-cache* (integerp (car *hud-cache*)) (stringp (cdr *hud-cache*)))))
   (check-equal "the first line splits into method and path"
                (subseq (split-words (first (split-lines head))) 0 2)
                '("GET" "/recent?n=7")))

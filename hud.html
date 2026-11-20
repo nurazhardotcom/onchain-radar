@@ -1,0 +1,477 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>chain-radar · tactical HUD</title>
+<style>
+  :root{
+    --bg:#070a0f; --ink:#c9d6e6; --dim:#5f7288; --line:#16202d;
+    --infantry:#38f2b0; --armor:#ffc247; --air:#ff3d7f; --blocked:#ff5a5a;
+    --cyan:#57d8ff;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%}
+  body{
+    margin:0; background:
+      radial-gradient(1200px 700px at 30% -10%, #10202e 0%, transparent 60%),
+      radial-gradient(900px 600px at 110% 110%, #1a1024 0%, transparent 55%),
+      var(--bg);
+    color:var(--ink);
+    font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
+    overflow:hidden;
+  }
+  #app{display:grid; grid-template-rows:auto 1fr auto; height:100%}
+
+  header{
+    display:flex; align-items:center; gap:18px; flex-wrap:wrap;
+    padding:10px 16px; border-bottom:1px solid var(--line);
+    background:linear-gradient(180deg,rgba(16,28,40,.9),rgba(7,10,15,.6));
+  }
+  h1{margin:0; font-size:13px; letter-spacing:.32em; font-weight:600; color:#8fa6bd}
+  h1 b{color:var(--cyan); font-weight:700}
+
+  #status{display:flex; align-items:center; gap:8px; padding:3px 10px 3px 8px;
+    border:1px solid var(--line); border-radius:999px; font-size:11px; letter-spacing:.14em}
+  #status i{width:7px; height:7px; border-radius:50%; background:#5f7288; box-shadow:0 0 0 0 rgba(0,0,0,0)}
+  #status[data-state="connected"]{border-color:#1d4a3a; color:#7ff0c0}
+  #status[data-state="connected"] i{background:var(--infantry); animation:pulse 1.6s infinite}
+  #status[data-state="reconnecting"]{border-color:#5a3a12; color:#ffcf7a}
+  #status[data-state="reconnecting"] i{background:var(--armor); animation:blink .9s steps(2,end) infinite}
+  #status[data-state="idle"]{color:var(--dim)}
+  @keyframes pulse{0%{box-shadow:0 0 0 0 rgba(56,242,176,.55)}70%{box-shadow:0 0 0 7px rgba(56,242,176,0)}100%{box-shadow:0 0 0 0 rgba(56,242,176,0)}}
+  @keyframes blink{50%{opacity:.25}}
+
+  .counters{display:flex; gap:10px; margin-left:auto; flex-wrap:wrap}
+  .c{min-width:88px; padding:3px 9px; border:1px solid var(--line); border-radius:6px;
+     background:rgba(12,20,29,.75); position:relative; overflow:hidden}
+  .c label{display:block; font-size:9.5px; letter-spacing:.18em; color:var(--dim)}
+  .c b{font-size:17px; font-weight:600; font-variant-numeric:tabular-nums}
+  .c::after{content:""; position:absolute; inset:auto 0 0 0; height:2px; opacity:.85}
+  .c.infantry b{color:var(--infantry)} .c.infantry::after{background:var(--infantry)}
+  .c.armor b{color:var(--armor)}       .c.armor::after{background:var(--armor)}
+  .c.air b{color:var(--air)}           .c.air::after{background:var(--air)}
+  .c.blocked b{color:var(--blocked)}   .c.blocked::after{background:var(--blocked)}
+
+  main{display:grid; grid-template-columns:1fr 320px; min-height:0}
+  #stage{position:relative; min-width:0; min-height:0}
+  canvas{display:block; width:100%; height:100%}
+  #hint{position:absolute; left:14px; bottom:12px; color:#4b5c70; font-size:10.5px; letter-spacing:.12em}
+
+  aside{border-left:1px solid var(--line); display:flex; flex-direction:column; min-height:0;
+    background:linear-gradient(180deg,rgba(12,18,26,.85),rgba(7,10,15,.4))}
+  aside h2{margin:0; padding:9px 12px; font-size:10px; letter-spacing:.22em; color:var(--dim);
+    border-bottom:1px solid var(--line); font-weight:600; display:flex; justify-content:space-between}
+  aside h2 span{color:#34465a}
+  #rows{list-style:none; margin:0; padding:0; overflow:hidden; flex:1}
+  #rows li{display:grid; grid-template-columns:58px 1fr 52px 58px; gap:6px; align-items:center;
+    padding:5px 10px; border-bottom:1px solid rgba(22,32,45,.7); font-size:11px;
+    animation:in .28s ease-out}
+  @keyframes in{from{opacity:0; transform:translateX(8px)}to{opacity:1; transform:none}}
+  #rows .u{font-weight:600; letter-spacing:.08em; font-size:9.5px}
+  #rows .infantry .u{color:var(--infantry)} #rows .armor .u{color:var(--armor)} #rows .air .u{color:var(--air)}
+  #rows .sig{color:#8ea4bb; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+  #rows .d{color:#6f8298; text-align:right; font-variant-numeric:tabular-nums}
+  #rows .b{text-align:right; font-size:9.5px; letter-spacing:.1em; color:#324356}
+  #rows .b.on{color:var(--blocked)}
+
+  footer{display:flex; gap:16px; padding:6px 16px; border-top:1px solid var(--line);
+    font-size:10px; letter-spacing:.14em; color:#42556a}
+  footer b{color:#7d93aa; font-weight:500}
+
+  @media (max-width:820px){
+    main{grid-template-columns:1fr; grid-template-rows:1fr 190px}
+    aside{border-left:0; border-top:1px solid var(--line)}
+    .counters{width:100%; margin-left:0}
+  }
+  @media (prefers-reduced-motion:reduce){ #status i{animation:none} #rows li{animation:none} }
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <h1>CHAIN<b>RADAR</b></h1>
+    <div id="status" data-state="idle" role="status" aria-live="polite">
+      <i aria-hidden="true"></i><span id="statusText">CONNECTING</span>
+    </div>
+    <div class="counters">
+      <div class="c infantry"><label>INFANTRY</label><b id="cInf">0</b></div>
+      <div class="c armor"><label>ARMOR</label><b id="cArm">0</b></div>
+      <div class="c air"><label>AIR</label><b id="cAir">0</b></div>
+      <div class="c blocked"><label>BLOCKED</label><b id="cBlk">0</b></div>
+    </div>
+  </header>
+
+  <main>
+    <div id="stage">
+      <canvas id="field" aria-label="isometric radar field"></canvas>
+      <div id="hint">USDC MENTIONS · CONFIRMED · ISOMETRIC LANE VIEW</div>
+    </div>
+    <aside>
+      <h2>LATEST <span id="feedCount">0</span></h2>
+      <ol id="rows"></ol>
+    </aside>
+  </main>
+
+  <footer>
+    <span>EVENTS <b id="fEvents">0</b></span>
+    <span>RATE <b id="fRate">0</b>/s</span>
+    <span>ON FIELD <b id="fUnits">0</b>/250</span>
+    <span>FPS <b id="fFps">–</b></span>
+    <span style="margin-left:auto" id="fSig">idle</span>
+  </footer>
+</div>
+
+<script>
+"use strict";
+(function () {
+  /* ---------- counters and feed ---------- */
+  const el = (id) => document.getElementById(id);
+  const counters = { infantry: 0, armor: 0, air: 0, blocked: 0 };
+  const shown = { infantry: el("cInf"), armor: el("cArm"), air: el("cAir"), blocked: el("cBlk") };
+  const rows = el("rows"), feedCount = el("feedCount");
+  const status = el("status"), statusText = el("statusText");
+  let total = 0, feedRows = 0, lastSig = "idle";
+
+  const FEED_MAX = 14;
+
+  function setStatus(state, text) {
+    status.dataset.state = state;
+    statusText.textContent = text;
+  }
+
+  function feed(ev) {
+    const li = document.createElement("li");
+    li.className = ev.unit;
+    const sig = String(ev.sig || "");
+    li.innerHTML =
+      '<span class="u">' + ev.unit.slice(0, 4).toUpperCase() + "</span>" +
+      '<span class="sig" title="' + sig.replace(/"/g, "&quot;") + '">' + sig.slice(0, 18) + "…</span>" +
+      '<span class="d">' + (ev.depth | 0) + "</span>" +
+      '<span class="b' + (ev.blocked ? " on" : "") + '">' + (ev.blocked ? "BLOCK" : "OK") + "</span>";
+    rows.insertBefore(li, rows.firstChild);
+    feedRows++;
+    feedCount.textContent = feedRows;
+    while (rows.childElementCount > FEED_MAX) rows.removeChild(rows.lastChild);
+  }
+
+  /* ---------- the isometric field ---------- */
+  const canvas = el("field");
+  const ctx = canvas.getContext("2d", { alpha: true });
+  const GRID = 15;              // tiles per side
+  const TILE_W = 66, TILE_H = 33;
+  const MAX_UNITS = 250;
+  const units = [];
+  let gridLayer = null;          // pre-rendered static grid (offscreen canvas)
+  let W = 0, H = 0, DPR = 1, cx = 0, cy = 0, scale = 1;
+  let lowFX = false;             // busy field: drop glows, keep the frame rate
+
+  const iso = (gx, gy) => [cx + (gx - gy) * TILE_W * 0.5 * scale,
+                           cy + (gx + gy) * TILE_H * 0.5 * scale];
+
+  function layout() {
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+    const r = canvas.getBoundingClientRect();
+    W = Math.max(320, Math.floor(r.width));
+    H = Math.max(220, Math.floor(r.height));
+    canvas.width = Math.floor(W * DPR);
+    canvas.height = Math.floor(H * DPR);
+    // fit the diamond: width spans GRID*TILE_W, height GRID*TILE_H
+    const fitW = W / (GRID * TILE_W + 32);
+    const fitH = H / (GRID * TILE_H + 40);
+    scale = Math.max(0.35, Math.min(1.35, Math.min(fitW, fitH)));
+    cx = W * 0.5;
+    // iso(0,0) is the top corner, so lift by half the diamond's height
+    cy = H * 0.5 - GRID * TILE_H * 0.5 * scale;
+    buildGrid();
+  }
+
+  function buildGrid() {
+    gridLayer = document.createElement("canvas");
+    gridLayer.width = Math.floor(W * DPR);
+    gridLayer.height = Math.floor(H * DPR);
+    const g = gridLayer.getContext("2d");
+    g.scale(DPR, DPR);
+    g.clearRect(0, 0, W, H);
+
+    // soft floor glow under the diamond
+    const [tx, ty] = iso(0, 0), [rx, ry] = iso(GRID, 0),
+          [bx, by] = iso(GRID, GRID), [lx, ly] = iso(0, GRID);
+    g.beginPath();
+    g.moveTo(tx, ty); g.lineTo(rx, ry); g.lineTo(bx, by); g.lineTo(lx, ly); g.closePath();
+    const glow = g.createRadialGradient(cx, cy, 10, cx, cy, Math.max(W, H) * 0.6);
+    glow.addColorStop(0, "rgba(30,74,96,.30)");
+    glow.addColorStop(0.55, "rgba(16,34,48,.16)");
+    glow.addColorStop(1, "rgba(7,10,15,0)");
+    g.fillStyle = glow;
+    g.fill();
+
+    // tiles
+    g.lineWidth = 1;
+    for (let i = 0; i <= GRID; i++) {
+      for (const axis of [0, 1]) {
+        const a = axis === 0 ? iso(i, 0) : iso(0, i);
+        const b = axis === 0 ? iso(i, GRID) : iso(GRID, i);
+        const edge = i === 0 || i === GRID;
+        g.strokeStyle = edge ? "rgba(87,216,255,.30)" : "rgba(45,74,96,.30)";
+        g.beginPath(); g.moveTo(a[0], a[1]); g.lineTo(b[0], b[1]); g.stroke();
+      }
+    }
+    // diamond rim
+    g.strokeStyle = "rgba(87,216,255,.55)";
+    g.lineWidth = 1.4;
+    g.beginPath(); g.moveTo(tx, ty); g.lineTo(rx, ry); g.lineTo(bx, by); g.lineTo(lx, ly); g.closePath(); g.stroke();
+
+    // range rings, in grid space so they look isometric
+    for (const ring of [0.28, 0.5, 0.72]) {
+      g.beginPath();
+      const steps = 72, rad = ring * GRID * 0.5, mid = GRID * 0.5;
+      for (let s = 0; s <= steps; s++) {
+        const t = (s / steps) * Math.PI * 2;
+        const p = iso(mid + Math.cos(t) * rad, mid + Math.sin(t) * rad);
+        s ? g.lineTo(p[0], p[1]) : g.moveTo(p[0], p[1]);
+      }
+      g.closePath();
+      g.strokeStyle = "rgba(87,216,255,.13)";
+      g.stroke();
+    }
+  }
+
+  /* ---------- entities ---------- */
+  const SPEED = { infantry: 5.6, armor: 2.3, air: 7.4 };
+  const LANES = 9;
+
+  function spawn(ev) {
+    const unit = ev.unit === "armor" || ev.unit === "air" ? ev.unit : "infantry";
+    const dir = Math.random() < 0.5 ? 1 : -1;
+    const lane = (Math.random() * LANES) | 0;
+    const gy = ((lane + 0.5) / LANES) * GRID + (Math.random() - 0.5) * 0.5;
+    // units share their lane but not their moment: a burst at 200/s would
+    // otherwise only ever be visible at the edge it entered from
+    const progress = Math.random() * (GRID - 1.2);
+    units.push({
+      unit: unit,
+      gx: dir > 0 ? progress : GRID - progress,
+      gy: gy,
+      dir: dir,
+      speed: SPEED[unit] * (0.85 + Math.random() * 0.35),
+      born: performance.now(),
+      life: 0,
+      depth: Number(ev.depth) || 0,
+      blocked: !!ev.blocked,
+      sig: ev.sig || "",
+      lift: 0,
+      spin: Math.random() * Math.PI * 2
+    });
+    // never let a burst cost more than MAX_UNITS — oldest leave first
+    while (units.length > MAX_UNITS) units.shift();
+  }
+
+  function badge(n) {
+    if (n >= 1e6) return (n / 1e6).toFixed(1) + "M";
+    if (n >= 1e3) return Math.round(n / 1e3) + "k";
+    return String(n | 0);
+  }
+
+  function drawInfantry(x, y, a, u) {
+    ctx.globalAlpha = a;
+    ctx.fillStyle = "#38f2b0";
+    ctx.shadowColor = "rgba(56,242,176,.9)";
+    ctx.shadowBlur = lowFX ? 0 : 12 * scale;
+    ctx.beginPath();
+    const s = 6.5 * scale;
+    // a small pointed craft, heading along its direction
+    ctx.moveTo(x + s * u.dir, y);
+    ctx.lineTo(x - s * 0.6 * u.dir, y - s * 0.62);
+    ctx.lineTo(x - s * 0.25 * u.dir, y);
+    ctx.lineTo(x - s * 0.6 * u.dir, y + s * 0.62);
+    ctx.closePath();
+    ctx.fill();
+    // trail
+    ctx.globalAlpha = a * 0.35;
+    ctx.fillStyle = "#9bffdc";
+    ctx.fillRect(x - s * 2.4 * u.dir, y - 0.8 * scale, s * 1.6 * u.dir, 1.6 * scale);
+    ctx.shadowBlur = 0;
+  }
+
+  function drawArmor(x, y, a, u, showBadge) {
+    ctx.globalAlpha = a;
+    const r = 10 * scale;
+    ctx.shadowColor = "rgba(255,194,71,.85)";
+    ctx.shadowBlur = lowFX ? 0 : 16 * scale;
+    ctx.fillStyle = "#2a1f0a";
+    ctx.strokeStyle = "#ffc247";
+    ctx.lineWidth = 1.6 * scale;
+    ctx.beginPath();
+    for (let i = 0; i < 6; i++) {
+      const t = (Math.PI / 3) * i + Math.PI / 6;
+      const px = x + Math.cos(t) * r, py = y + Math.sin(t) * r * 0.66;
+      i ? ctx.lineTo(px, py) : ctx.moveTo(px, py);
+    }
+    ctx.closePath();
+    ctx.fill(); ctx.stroke();
+    // depth badge -- only when the field is calm enough for it to be read
+    if (showBadge) {
+      ctx.shadowBlur = 0;
+      ctx.globalAlpha = Math.min(1, a + 0.25);
+      ctx.fillStyle = "#ffd98a";
+      ctx.font = 600 + " " + Math.max(8, Math.round(9 * scale)) + "px ui-monospace,monospace";
+      ctx.textAlign = "center";
+      ctx.fillText(badge(u.depth), x, y + 2.8 * scale);
+    }
+  }
+
+  function drawAir(x, y, a, u) {
+    const t = u.life;
+    ctx.globalAlpha = a;
+    ctx.shadowColor = "rgba(255,61,127,.95)";
+    ctx.shadowBlur = lowFX ? 0 : 18 * scale;
+    ctx.fillStyle = "#ff3d7f";
+    ctx.beginPath();
+    ctx.arc(x, y - u.lift, 5.2 * scale, 0, Math.PI * 2);
+    ctx.fill();
+    // alert rings
+    for (let k = 0; k < 2; k++) {
+      const phase = ((t * 1.6 + k * 0.5) % 1);
+      const rr = (7 + phase * 20) * scale;
+      ctx.globalAlpha = a * (1 - phase) * 0.8;
+      ctx.strokeStyle = k ? "#ff9ec4" : "#ff3d7f";
+      ctx.lineWidth = 1.4 * scale;
+      ctx.beginPath(); ctx.ellipse(x, y - u.lift, rr, rr * 0.55, 0, 0, Math.PI * 2); ctx.stroke();
+    }
+    // vertical tail
+    ctx.globalAlpha = a * 0.3;
+    ctx.strokeStyle = "#ff7fae";
+    ctx.beginPath(); ctx.moveTo(x, y - u.lift); ctx.lineTo(x - 2 * scale, y + 12 * scale); ctx.stroke();
+    ctx.shadowBlur = 0;
+  }
+
+  function step(dt) {
+    const now = performance.now();
+    for (let i = units.length - 1; i >= 0; i--) {
+      const u = units[i];
+      u.life = (now - u.born) / 1000;
+      u.gx += u.dir * u.speed * dt;
+      if (u.unit === "air") u.lift = Math.min(26 * scale, u.lift + 14 * dt * scale);
+      if (u.gx < -4 || u.gx > GRID + 4 || u.life > 26) units.splice(i, 1);
+    }
+  }
+
+  function render(now) {
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    ctx.clearRect(0, 0, W, H);
+    if (gridLayer) ctx.drawImage(gridLayer, 0, 0, W, H);
+
+    // sweep
+    const sweep = (now / 5200) % (Math.PI * 2);
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.rotate(sweep);
+    const grad = ctx.createLinearGradient(0, 0, GRID * TILE_W * 0.5 * scale, 0);
+    grad.addColorStop(0, "rgba(87,216,255,.22)");
+    grad.addColorStop(1, "rgba(87,216,255,0)");
+    ctx.strokeStyle = grad;
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(GRID * TILE_W * 0.5 * scale, 0); ctx.stroke();
+    ctx.restore();
+
+    // back to front so nearer units overlap farther ones
+    units.sort((p, q) => (p.gx + p.gy) - (q.gx + q.gy));
+    let armors = 0;
+    for (const u of units) if (u.unit === "armor") armors++;
+    const showBadges = armors <= 35 && scale > 0.5;
+    // past ~140 entities the glow is what costs the frame; shapes stay
+    lowFX = units.length > 140;
+    for (const u of units) {
+      const [x, y] = iso(u.gx, u.gy);
+      if (x < -60 || x > W + 60 || y < -80 || y > H + 80) continue;
+      const age = u.life;
+      const fadeIn = Math.min(1, age / 0.18);
+      const fadeOut = Math.min(1, (GRID + 4 - Math.abs(u.gx - GRID / 2)) / 2);
+      const a = Math.max(0, Math.min(fadeIn, fadeOut));
+      if (a <= 0.02) continue;
+      if (u.unit === "armor") drawArmor(x, y, a, u, showBadges);
+      else if (u.unit === "air") drawAir(x, y, a, u);
+      else drawInfantry(x, y, a, u);
+    }
+    ctx.globalAlpha = 1;
+    ctx.shadowBlur = 0;
+  }
+
+  /* ---------- the loop ---------- */
+  let last = performance.now(), fpsAcc = 0, fpsN = 0, fpsAt = 0, frame = 0;
+  const fFps = el("fFps"), fUnits = el("fUnits"), fEvents = el("fEvents"), fRate = el("fRate"), fSig = el("fSig");
+  let rateMark = performance.now(), rateCount = 0, rate = 0;
+
+  function loop(now) {
+    const dt = Math.min(0.05, (now - last) / 1000);
+    last = now;
+    step(dt);
+    render(now);
+
+    fpsAcc += dt; fpsN++;
+    if (now - fpsAt > 500) {
+      fFps.textContent = fpsN ? Math.round(fpsN / fpsAcc) : "–";
+      fpsAt = now; fpsAcc = 0; fpsN = 0;
+    }
+    if (now - rateMark > 1000) {
+      rate = Math.round((rateCount * 1000) / (now - rateMark));
+      rateCount = 0; rateMark = now;
+      fRate.textContent = rate;
+    }
+    fUnits.textContent = units.length;
+    frame = requestAnimationFrame(loop);
+  }
+
+  /* ---------- the stream ---------- */
+  function onEvent(raw) {
+    let ev;
+    try { ev = JSON.parse(raw); } catch (_) { return; }
+    if (!ev || (ev.unit !== "infantry" && ev.unit !== "armor" && ev.unit !== "air")) return;
+
+    counters[ev.unit]++;
+    if (ev.blocked) counters.blocked++;
+    total++;
+    rateCount++;
+
+    shown[ev.unit].textContent = counters[ev.unit];
+    shown.blocked.textContent = counters.blocked;
+    fEvents.textContent = total;
+    lastSig = String(ev.sig || "");
+    fSig.textContent = ev.unit.toUpperCase() + " · " + (ev.blocked ? "BLOCKED" : "OK") +
+                       " · depth " + (ev.depth | 0) + " · " + lastSig.slice(0, 12) + "…";
+
+    spawn(ev);
+    feed(ev);
+  }
+
+  let es = null;
+
+  function connect() {
+    if (es) { try { es.close(); } catch (_) {} }
+    setStatus("idle", "CONNECTING");
+    es = new EventSource("/events");
+
+    es.onopen = function () { setStatus("connected", "CONNECTED"); };
+    es.onmessage = function (m) { onEvent(m.data); };
+    es.onerror = function () {
+      // EventSource retries on its own; say so instead of guessing
+      setStatus("reconnecting", "RECONNECTING");
+    };
+  }
+
+  window.addEventListener("resize", layout);
+  if (window.ResizeObserver) new ResizeObserver(layout).observe(canvas);
+  layout();
+  connect();
+  requestAnimationFrame(loop);
+
+  // expose a little of it for the curious (and for tests)
+  window.CHAIN_RADAR_HUD = {
+    counters: counters, units: units, max: MAX_UNITS, rate: function () { return rate; },
+    spawn: spawn   // a hook for stress tests; the stream is the normal caller
+  };
+})();
+</script>
+</body>
+</html>

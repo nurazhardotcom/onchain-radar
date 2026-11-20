@@ -1,7 +1,7 @@
 # /etc/systemd/system/chain-radar.service
 #
 #   sudo useradd --system --home /opt/chain-radar --shell /usr/sbin/nologin radar
-#   sudo cp chain-radar.lisp /opt/chain-radar/
+#   sudo cp chain-radar.lisp hud.html /opt/chain-radar/
 #   sudo cp deploy/chain-radar.service /etc/systemd/system/
 #   sudo systemctl daemon-reload && sudo systemctl enable --now chain-radar
 #
