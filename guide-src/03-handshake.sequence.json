@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "diagram_type": "sequence",
+  "meta": { "title": "The upgrade, the subscribe, and what happens next", "output": "guide-src/preview/03-handshake.html", "viewBox": [1080, 600], "column_fit": "spread", "quality_profile": "standard" },
+  "participants": [
+    { "id": "loop", "type": "backend", "label": "client-loop", "sublabel": "owns the socket" },
+    { "id": "tls", "type": "cloud", "label": "openssl s_client", "sublabel": "child process" },
+    { "id": "sol", "type": "external", "label": "Solana WSS", "sublabel": "mainnet-beta" },
+    { "id": "recv", "type": "backend", "label": "receive-loop", "sublabel": "reads frames" },
+    { "id": "ping", "type": "backend", "label": "ping-loop", "sublabel": "every 20 s" }
+  ],
+  "segments": [
+    { "from": 148, "to": 258, "label": "Connect" },
+    { "from": 262, "to": 352, "label": "Subscribe" },
+    { "from": 356, "to": 505, "label": "Stream + keepalive" }
+  ],
+  "messages": [
+    { "id": "spawn", "from": "loop", "to": "tls", "y": 162, "label": "spawn openssl", "variant": "default" },
+    { "id": "tcp", "from": "tls", "to": "sol", "y": 190, "label": "TCP 443 + TLS", "variant": "emphasis" },
+    { "id": "upgrade", "from": "loop", "to": "tls", "y": 216, "label": "GET / Upgrade: websocket", "variant": "emphasis" },
+    { "id": "relay", "from": "tls", "to": "sol", "y": 244, "label": "TLS record", "variant": "dashed" },
+    { "id": "accept", "from": "sol", "to": "loop", "y": 272, "label": "101 Switching Protocols", "variant": "return" },
+    { "id": "sub", "from": "loop", "to": "sol", "y": 300, "label": "logsSubscribe:{mentions:[USDC]}", "variant": "emphasis" },
+    { "id": "ack", "from": "sol", "to": "loop", "y": 328, "label": "result: subscription id", "variant": "return" },
+    { "id": "t-recv", "from": "loop", "to": "recv", "y": 360, "label": "start receive-loop", "variant": "dashed" },
+    { "id": "t-ping", "from": "loop", "to": "ping", "y": 392, "label": "start ping-loop", "variant": "dashed" },
+    { "id": "notif", "from": "sol", "to": "recv", "y": 420, "label": "logsNotification x N", "variant": "default" },
+    { "id": "pingm", "from": "ping", "to": "sol", "y": 452, "label": "ping (opcode 9)", "variant": "dashed" },
+    { "id": "pong", "from": "sol", "to": "ping", "y": 480, "label": "pong (opcode 10)", "variant": "return" },
+    { "id": "close", "from": "sol", "to": "recv", "y": 510, "label": "close (1000)", "variant": "return" }
+  ],
+  "cards": [
+    { "dot": "cyan", "title": "Nothing is Lisp TLS", "items": ["The handshake bytes are crafted by hand and relayed through openssl", "The 101 has to contain the upgrade, or ws-open signals"] },
+    { "dot": "emerald", "title": "Two threads from one socket", "items": ["receive-loop owns reads; ping-loop only writes", "A pong that never arrives is not fatal: the 60 s silence rule is"] }
+  ]
+}
