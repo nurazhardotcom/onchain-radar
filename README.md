@@ -3,12 +3,13 @@
 A Solana mainnet log radar in one self-contained Common Lisp file: it holds a
 WebSocket subscription to **every transaction that mentions USDC**, sorts each
 notification into a unit, and pushes the result to any number of browsers over
-Server-Sent Events — the event stream behind an isometric tower-defense HUD.
+Server-Sent Events — the event stream behind *the street*, a live HUD where
+USDC transactions become people waiting for a bus.
 
 ```sh
 sbcl --load chain-radar.lisp --eval '(radar:start-all 8080)' --eval '(sleep 86400)'
 curl -N localhost:8080/events     # id: 8123 / data: {"sig":…,"unit":…}
-open http://localhost:8080/        # the isometric HUD (hud.html)
+open http://localhost:8080/        # the street (hud.html)
 ```
 
 No Quicklisp, no ASDF, no build step. One file, `chain-radar.lisp`, ~1,100
@@ -67,7 +68,7 @@ mints configured this is "the one named in the logs, else the first").
 | `GET /metrics` | Prometheus text: `radar_events_total`, `radar_events_by_unit_total{unit=…}`, `radar_reconnects_total`, `radar_bad_json_total`, `radar_sse_clients`, `radar_sse_dropped_total`, `radar_last_event_id`, `radar_silent_seconds`, `radar_ring_used`, `radar_running`, `radar_uptime_seconds` |
 | `GET /status` | counters: `running`, `endpoint`, `mentions`, `subscribed`, `events`, `notifications`, `reconnects`, `bad_json`, `sse_clients`, `sse_dropped`, `last_event_id`, `silent_for` |
 | `GET /healthz` | 200 when subscribed and something arrived in the last 60 s, else 503 — for a supervisor |
-| `GET /` or `GET /hud.html` | the browser HUD: an isometric lane view of every event, counters, and a live feed; read from `hud.html` beside the source (404 if it is missing, `RADAR_HUD`/`*hud-path*` to move it) |
+| `GET /` or `GET /hud.html` | the browser HUD, *the street*: a bus stop where each USDC transaction is a person who walks up and boards a bus (infantry walk, armor ride, air fly over, blocked stagger), with depth, a queue at the door and buses that fill and leave; read from `hud.html` beside the source (404 if it is missing, `RADAR_HUD`/`*hud-path*` to move it) |
 
 CORS is `*` on every response, so the stream can be read from any origin.
 
@@ -202,7 +203,7 @@ it. The seam is small: `*endpoint*`, `send-subscribe` and `notification->event`.
 | file | |
 |---|---|
 | `chain-radar.lisp` | everything: transport, JSON, classifier, ring, SSE server, lifecycle |
-| `hud.html` | the browser HUD: one file, no CDN, no fonts, no libraries; canvas + `EventSource('/events')` |
+| `hud.html` | *the street*: one file, no CDN, no fonts, no libraries; canvas + `EventSource('/events')`, 60 FPS at 250 people |
 | `chain-radar-test.lisp` | the assertions above |
 | `Dockerfile`, `.dockerignore` | `docker build -t chain-radar .` then run with `-p 8080:8080` |
 | `deploy/chain-radar.service` | systemd unit: restart on failure, hardened, env file |

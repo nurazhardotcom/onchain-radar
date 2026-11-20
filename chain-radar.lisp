@@ -17,8 +17,8 @@
 ;;;;   curl -s   localhost:8080/metrics   ; the same numbers for Prometheus
 ;;;;   curl -s  'localhost:8080/recent?n=50&unit=armor'
 ;;;;   curl -si  localhost:8080/healthz   ; 200 healthy, 503 silent
-;;;;   open      http://127.0.0.1:8080/   ; the isometric HUD (hud.html)
-;;;;                                        same stream, drawn as lanes
+;;;;   open      http://127.0.0.1:8080/   ; the street (hud.html): every
+;;;;                                        event is a person boarding a bus
 ;;;;
 ;;;;   Wire format, one event per line (the id is the SSE Last-Event-ID):
 ;;;;     id: 8123
