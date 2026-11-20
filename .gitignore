@@ -1,0 +1,8 @@
+# the explainer page: generated locally by guide/guide-src/build-guide.mjs,
+# 4.4 MB of inlined assets, rebuilt on demand -- not source.
+/guide/
+
+# SBCL build junk
+*.fasl
+*.lib
+*.lx64fsl
